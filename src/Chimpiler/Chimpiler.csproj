@@ -4,6 +4,7 @@
     <ProjectReference Include="..\Chimpiler.Core\Chimpiler.Core.csproj" />
     <ProjectReference Include="..\Chimpiler.Dacpac\Chimpiler.Dacpac.csproj" />
     <ProjectReference Include="..\Chimpiler.Kb\Chimpiler.Kb.csproj" />
+    <ProjectReference Include="..\Chimpiler.Bridge\Chimpiler.Bridge.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -15,6 +16,7 @@
     <EmbeddedResource Include="..\..\docs\cli\clawcker.md" Link="Resources\clawcker.md" />
     <EmbeddedResource Include="..\..\docs\cli\dacpac.md" Link="Resources\dacpac.md" />
     <EmbeddedResource Include="..\..\docs\cli\kb.md" Link="Resources\kb.md" />
+    <EmbeddedResource Include="..\..\docs\cli\macbridge.md" Link="Resources\macbridge.md" />
   </ItemGroup>
 
   <ItemGroup>

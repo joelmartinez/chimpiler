@@ -40,11 +40,19 @@ class Program
         var kbCommand = KbCommandFactory.Create();
         rootCommand.AddCommand(kbCommand);
 
+        // Create the macbridge command
+        rootCommand.AddCommand(MacBridgeCommandFactory.Create());
+
         // Create the help command
         var helpCommand = CreateHelpCommand(rootCommand);
         rootCommand.AddCommand(helpCommand);
 
-        return await rootCommand.InvokeAsync(args);
+        var invokeResult = await rootCommand.InvokeAsync(args);
+        // Handlers across the tool signal failure through
+        // Environment.ExitCode (e.g. macbridge check returns 126 for a
+        // denied or rejected command); InvokeAsync's own result only
+        // covers parse errors, so honour a handler-set code.
+        return invokeResult != 0 ? invokeResult : Environment.ExitCode;
     }
 
     static Command CreateHelpCommand(RootCommand rootCommand)
@@ -87,6 +95,7 @@ class Program
         Console.WriteLine("  ef-migrate    Generate DACPACs from EF Core DbContext models");
         Console.WriteLine("  clawcker      Manage local OpenClaw instances using Docker");
         Console.WriteLine("  kb            Agent-ready local GraphRAG knowledge base backed by SQLite");
+        Console.WriteLine("  macbridge     Mac command bridge client: signed, allowlist-checked commands (no shell)");
         Console.WriteLine("  help          Display help information for Chimpiler or a specific subcommand");
         Console.WriteLine();
         Console.WriteLine("Options:");
@@ -117,6 +126,11 @@ class Program
         else if (subcommand.Equals("kb", StringComparison.OrdinalIgnoreCase))
         {
             var helpText = LoadEmbeddedMarkdown("kb.md");
+            Console.WriteLine(helpText);
+        }
+        else if (subcommand.Equals("macbridge", StringComparison.OrdinalIgnoreCase))
+        {
+            var helpText = LoadEmbeddedMarkdown("macbridge.md");
             Console.WriteLine(helpText);
         }
         else
