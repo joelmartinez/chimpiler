@@ -5,18 +5,18 @@ using Chimpiler.Bridge;
 namespace Chimpiler;
 
 /// <summary>
-/// Builds the `chimpiler macbridge` command tree: the Mac-side client
-/// for the Mac command bridge (signed jobs from a queue, checked by
+/// Builds the `chimpiler agentbridge` command tree: the AgentBridge
+/// client (signed jobs from a queue, checked by
 /// the wrapper core, never a shell). The install on a Mac is a
 /// separate, owner-approved step; these commands only run where they
 /// are invoked.
 /// </summary>
-internal static class MacBridgeCommandFactory
+internal static class AgentBridgeCommandFactory
 {
     public static Command Create()
     {
-        var command = new Command("macbridge",
-            "Mac command bridge client: run signed, allowlist-checked commands from a job queue (no shell)");
+        var command = new Command("agentbridge",
+            "AgentBridge client: run signed, allowlist-checked commands from a job queue (no shell)");
 
         command.AddCommand(CreateCheck());
         command.AddCommand(CreateRunOnce());

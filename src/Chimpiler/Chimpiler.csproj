@@ -16,7 +16,7 @@
     <EmbeddedResource Include="..\..\docs\cli\clawcker.md" Link="Resources\clawcker.md" />
     <EmbeddedResource Include="..\..\docs\cli\dacpac.md" Link="Resources\dacpac.md" />
     <EmbeddedResource Include="..\..\docs\cli\kb.md" Link="Resources\kb.md" />
-    <EmbeddedResource Include="..\..\docs\cli\macbridge.md" Link="Resources\macbridge.md" />
+    <EmbeddedResource Include="..\..\docs\cli\agentbridge.md" Link="Resources\agentbridge.md" />
   </ItemGroup>
 
   <ItemGroup>
