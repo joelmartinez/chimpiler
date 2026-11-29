@@ -217,7 +217,7 @@ public static class Consumer
 }
 
 /// <summary>
-/// Client configuration for the agentbridge subcommand: where the spool
+/// Client configuration for the klk subcommand: where the spool
 /// lives, which publisher public key is pinned, and where the wrapper
 /// config and seen store live. Queue credentials are files, never
 /// values in this config.
@@ -257,13 +257,13 @@ public sealed class BridgeClientConfig
         var transport = new FileTransport(SpoolDir);
         var seen = new SeenStore(SeenStorePath);
         var config = WrapperCore.LoadConfig(WrapperConfigPath);
-        log?.WriteLine($"agentbridge daemon: watching spool {SpoolDir}");
+        log?.WriteLine($"klk daemon: watching spool {SpoolDir}");
         while (!cancellationToken.IsCancellationRequested)
         {
             var handled = Consumer.Drain(transport, PublicKey, seen, config);
             if (handled > 0)
             {
-                log?.WriteLine($"agentbridge daemon: handled {handled} job(s)");
+                log?.WriteLine($"klk daemon: handled {handled} job(s)");
             }
             try
             {

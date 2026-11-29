@@ -1,6 +1,6 @@
-# `chimpiler agentbridge` — AgentBridge client
+# `chimpiler klk` — KLK client (klkbridge)
 
-The client for AgentBridge. It runs on the owner's machine (the
+The client for KLK, served by the klkbridge job queue. It runs on the owner's machine (the
 first deployment is a Mac). It takes signed jobs from a job queue,
 verifies each one (Ed25519 signature against a
 pinned publisher public key, expiry, one-time nonce), hands the
@@ -28,14 +28,14 @@ reference implementation:
 
 ```bash
 # Evaluate one command through the wrapper core, locally
-chimpiler agentbridge check --config wrapper.json "echo hello"
-chimpiler agentbridge check --config wrapper.json --approved "some-tool --flag"
+chimpiler klk check --config wrapper.json "echo hello"
+chimpiler klk check --config wrapper.json --approved "some-tool --flag"
 
 # Drain the job spool once (verify, run, post results)
-chimpiler agentbridge run-once --config bridge.json
+chimpiler klk run-once --config bridge.json
 
 # Poll continuously; this is what launchd runs on the Mac
-chimpiler agentbridge daemon --config bridge.json
+chimpiler klk daemon --config bridge.json
 ```
 
 ## Config files
@@ -50,10 +50,10 @@ Bridge client config (`run-once` / `daemon --config`):
 
 ```json
 {
-  "spool_dir": "/Users/bridge/.agentbridge/spool",
+  "spool_dir": "/Users/bridge/.klk/spool",
   "public_key_hex": "<publisher Ed25519 public key, hex>",
-  "wrapper_config": "/Users/bridge/.agentbridge/wrapper.json",
-  "seen_store": "/Users/bridge/.agentbridge/seen.jsonl"
+  "wrapper_config": "/Users/bridge/.klk/wrapper.json",
+  "seen_store": "/Users/bridge/.klk/seen.jsonl"
 }
 ```
 

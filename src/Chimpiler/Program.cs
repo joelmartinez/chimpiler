@@ -40,8 +40,8 @@ class Program
         var kbCommand = KbCommandFactory.Create();
         rootCommand.AddCommand(kbCommand);
 
-        // Create the agentbridge command
-        rootCommand.AddCommand(AgentBridgeCommandFactory.Create());
+        // Create the klk command
+        rootCommand.AddCommand(KlkCommandFactory.Create());
 
         // Create the help command
         var helpCommand = CreateHelpCommand(rootCommand);
@@ -49,7 +49,7 @@ class Program
 
         var invokeResult = await rootCommand.InvokeAsync(args);
         // Handlers across the tool signal failure through
-        // Environment.ExitCode (e.g. agentbridge check returns 126 for a
+        // Environment.ExitCode (e.g. klk check returns 126 for a
         // denied or rejected command); InvokeAsync's own result only
         // covers parse errors, so honour a handler-set code.
         return invokeResult != 0 ? invokeResult : Environment.ExitCode;
@@ -95,7 +95,7 @@ class Program
         Console.WriteLine("  ef-migrate    Generate DACPACs from EF Core DbContext models");
         Console.WriteLine("  clawcker      Manage local OpenClaw instances using Docker");
         Console.WriteLine("  kb            Agent-ready local GraphRAG knowledge base backed by SQLite");
-        Console.WriteLine("  agentbridge   AgentBridge client: signed, allowlist-checked commands (no shell)");
+        Console.WriteLine("  klk   KLK client: signed, allowlist-checked commands (no shell)");
         Console.WriteLine("  help          Display help information for Chimpiler or a specific subcommand");
         Console.WriteLine();
         Console.WriteLine("Options:");
@@ -128,9 +128,9 @@ class Program
             var helpText = LoadEmbeddedMarkdown("kb.md");
             Console.WriteLine(helpText);
         }
-        else if (subcommand.Equals("agentbridge", StringComparison.OrdinalIgnoreCase))
+        else if (subcommand.Equals("klk", StringComparison.OrdinalIgnoreCase))
         {
-            var helpText = LoadEmbeddedMarkdown("agentbridge.md");
+            var helpText = LoadEmbeddedMarkdown("klk.md");
             Console.WriteLine(helpText);
         }
         else

@@ -11,7 +11,7 @@ namespace Chimpiler.Tests;
 /// to the same behaviour, including one job signed by the Python
 /// publisher, verified here.
 /// </summary>
-public class AgentBridgeTests : IDisposable
+public class KlkTests : IDisposable
 {
     private readonly string _dir;
     private readonly WrapperCore.Config _config;
@@ -28,9 +28,9 @@ public class AgentBridgeTests : IDisposable
         "\"issued_at\":1800000000,\"expires_at\":1800000300," +
         "\"sig\":\"f1a64e5215f22abc8ebfcc66ed8493e768198e386c9fc12fcfb79db69d064a06216eb7b0322b6bda2d067a88fbd946c399cbc1e1e012916e03e6d070c2b0b20a\"}";
 
-    public AgentBridgeTests()
+    public KlkTests()
     {
-        _dir = Path.Combine(Path.GetTempPath(), "agentbridge-tests-" + Guid.NewGuid().ToString("N"));
+        _dir = Path.Combine(Path.GetTempPath(), "klk-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_dir);
         var configJson = $$"""
             {

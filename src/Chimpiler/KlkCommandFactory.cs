@@ -5,18 +5,18 @@ using Chimpiler.Bridge;
 namespace Chimpiler;
 
 /// <summary>
-/// Builds the `chimpiler agentbridge` command tree: the AgentBridge
+/// Builds the `chimpiler klk` command tree: the Klk
 /// client (signed jobs from a queue, checked by
 /// the wrapper core, never a shell). The install on a Mac is a
 /// separate, owner-approved step; these commands only run where they
 /// are invoked.
 /// </summary>
-internal static class AgentBridgeCommandFactory
+internal static class KlkCommandFactory
 {
     public static Command Create()
     {
-        var command = new Command("agentbridge",
-            "AgentBridge client: run signed, allowlist-checked commands from a job queue (no shell)");
+        var command = new Command("klk",
+            "KLK client: run signed, allowlist-checked commands from a job queue (no shell)");
 
         command.AddCommand(CreateCheck());
         command.AddCommand(CreateRunOnce());
