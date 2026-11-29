@@ -217,62 +217,200 @@ public static class Consumer
 }
 
 /// <summary>
-/// Client configuration for the klk subcommand: where the spool
-/// lives, which publisher public key is pinned, and where the wrapper
-/// config and seen store live. Queue credentials are files, never
-/// values in this config.
+/// Client configuration for the klk subcommand. Two shapes: the api
+/// shape (api_endpoint + mac_token_file, the real klkbridge HTTPS
+/// queue) or the spool shape (spool dir, pinned publisher public key,
+/// seen store — the local signed-job test transport). Queue
+/// credentials are files, never values in this config.
 /// </summary>
 public sealed class BridgeClientConfig
 {
-    public required string SpoolDir { get; init; }
-    public required string PublicKeyHex { get; init; }
+    // Spool shape (local testing with signed jobs).
+    public string? SpoolDir { get; init; }
+    public string? PublicKeyHex { get; init; }
+    public string? SeenStorePath { get; init; }
+
+    // API shape (the real klkbridge HTTPS queue).
+    public string? ApiEndpoint { get; init; }
+    public string? MacTokenFile { get; init; }
+    public int PollIntervalSecs { get; init; } = 5;
+
     public required string WrapperConfigPath { get; init; }
-    public required string SeenStorePath { get; init; }
+
+    public bool UseApi => ApiEndpoint is not null;
 
     public static BridgeClientConfig Load(string path)
     {
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
         var raw = doc.RootElement;
-        return new BridgeClientConfig
+
+        string? Get(string name) =>
+            raw.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString()
+                : null;
+
+        var cfg = new BridgeClientConfig
         {
-            SpoolDir = raw.GetProperty("spool_dir").GetString()!,
-            PublicKeyHex = raw.GetProperty("public_key_hex").GetString()!,
+            SpoolDir = Get("spool_dir"),
+            PublicKeyHex = Get("public_key_hex"),
             WrapperConfigPath = raw.GetProperty("wrapper_config").GetString()!,
-            SeenStorePath = raw.GetProperty("seen_store").GetString()!,
+            SeenStorePath = Get("seen_store"),
+            ApiEndpoint = Get("api_endpoint"),
+            MacTokenFile = Get("mac_token_file"),
+            PollIntervalSecs =
+                raw.TryGetProperty("poll_interval_secs", out var p)
+                && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var secs)
+                    ? secs
+                    : 5,
         };
+        if (cfg.UseApi)
+        {
+            if (string.IsNullOrEmpty(cfg.MacTokenFile))
+            {
+                throw new InvalidDataException(
+                    "api config requires mac_token_file (a file path, never the token value)");
+            }
+        }
+        else if (cfg.SpoolDir is null || cfg.PublicKeyHex is null || cfg.SeenStorePath is null)
+        {
+            throw new InvalidDataException(
+                "config needs either the api fields (api_endpoint, mac_token_file) " +
+                "or the spool fields (spool_dir, public_key_hex, seen_store)");
+        }
+        return cfg;
     }
 
-    public byte[] PublicKey => Convert.FromHexString(PublicKeyHex.Trim());
+    public byte[] PublicKey => Convert.FromHexString(PublicKeyHex!.Trim());
 
     /// <summary>
-    /// Poll loop the launchd job runs: drain the spool, wait, repeat,
-    /// until cancelled. Reconnect/backoff for the real NATS transport
-    /// lands with that transport; the file spool is local and needs
-    /// none.
+    /// Poll loop the launchd job runs, until cancelled. With api fields
+    /// in the config it polls the klkbridge HTTPS API at the configured
+    /// interval, handling one claimed job per poll; otherwise it drains
+    /// the local file spool (the signed-job test transport).
     /// </summary>
     public async Task RunDaemonAsync(CancellationToken cancellationToken,
         TimeSpan? pollInterval = null, TextWriter? log = null)
     {
-        var interval = pollInterval ?? TimeSpan.FromSeconds(2);
-        var transport = new FileTransport(SpoolDir);
-        var seen = new SeenStore(SeenStorePath);
         var config = WrapperCore.LoadConfig(WrapperConfigPath);
+        if (UseApi)
+        {
+            var interval = pollInterval ?? TimeSpan.FromSeconds(PollIntervalSecs);
+            var transport = new HttpsTransport(ApiEndpoint!, MacTokenFile!);
+            log?.WriteLine($"klk daemon: polling {ApiEndpoint} every {interval.TotalSeconds:0}s");
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    var handled = await PollApiOnceAsync(transport, config, log, cancellationToken);
+                    if (handled > 0)
+                    {
+                        log?.WriteLine($"klk daemon: handled {handled} job(s)");
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    // Status and transport trouble are logged, never the token.
+                    log?.WriteLine($"klk daemon: poll failed: {ex.GetType().Name}: {ex.Message}");
+                }
+                try
+                {
+                    await Task.Delay(interval, cancellationToken);
+                }
+                catch (TaskCanceledException)
+                {
+                    break;
+                }
+            }
+            return;
+        }
+
+        var spoolInterval = pollInterval ?? TimeSpan.FromSeconds(2);
+        var spool = new FileTransport(SpoolDir!);
+        var seen = new SeenStore(SeenStorePath!);
         log?.WriteLine($"klk daemon: watching spool {SpoolDir}");
         while (!cancellationToken.IsCancellationRequested)
         {
-            var handled = Consumer.Drain(transport, PublicKey, seen, config);
+            var handled = Consumer.Drain(spool, PublicKey, seen, config);
             if (handled > 0)
             {
                 log?.WriteLine($"klk daemon: handled {handled} job(s)");
             }
             try
             {
-                await Task.Delay(interval, cancellationToken);
+                await Task.Delay(spoolInterval, cancellationToken);
             }
             catch (TaskCanceledException)
             {
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// One API poll cycle: claim at most one job, evaluate it, post the
+    /// result. Returns 1 when a job was handled, else 0. A non-200/204
+    /// status means no job this cycle and is surfaced in the log as a
+    /// bare HTTP status.
+    /// </summary>
+    public static async Task<int> PollApiOnceAsync(HttpsTransport transport,
+        WrapperCore.Config config, TextWriter? log = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (handled, _) = await PollApiCycleAsync(transport, config, log, cancellationToken);
+        return handled;
+    }
+
+    private static async Task<(int Handled, bool Empty)> PollApiCycleAsync(
+        HttpsTransport transport, WrapperCore.Config config, TextWriter? log,
+        CancellationToken cancellationToken)
+    {
+        var (status, jobJson) = await transport.PollNextAsync(cancellationToken);
+        if (status == 204)
+        {
+            return (0, true);
+        }
+        if (status != 200 || jobJson is null)
+        {
+            log?.WriteLine($"klk: poll returned HTTP {status}; no job this cycle");
+            return (0, true);
+        }
+        var outcome = ApiConsumer.HandleApiJob(jobJson, config);
+        if (!outcome.Evaluated || outcome.JobId is null || outcome.ResultBody is null)
+        {
+            log?.WriteLine($"klk: malformed API job not run: {outcome.Error}");
+            return (0, false);
+        }
+        var postStatus = await transport.PostResultAsync(
+            outcome.JobId, outcome.ResultBody, cancellationToken);
+        if (postStatus != 200)
+        {
+            log?.WriteLine($"klk: result post for job {outcome.JobId} returned HTTP {postStatus}");
+        }
+        return (1, false);
+    }
+
+    /// <summary>
+    /// run-once over the API: poll until the queue reports empty (204),
+    /// bounded by a small number of empty polls, handling what it finds.
+    /// </summary>
+    public async Task<int> RunApiOnceAsync(TextWriter? log = null,
+        int maxEmptyPolls = 3, CancellationToken cancellationToken = default)
+    {
+        var config = WrapperCore.LoadConfig(WrapperConfigPath);
+        var transport = new HttpsTransport(ApiEndpoint!, MacTokenFile!);
+        var handled = 0;
+        var empty = 0;
+        while (empty < maxEmptyPolls)
+        {
+            var (n, wasEmpty) = await PollApiCycleAsync(
+                transport, config, log, cancellationToken);
+            handled += n;
+            empty = wasEmpty ? empty + 1 : 0;
+        }
+        return handled;
     }
 }

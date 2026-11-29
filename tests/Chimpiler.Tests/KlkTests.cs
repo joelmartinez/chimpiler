@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using Chimpiler.Bridge;
 using Xunit;
@@ -239,5 +241,116 @@ public class KlkTests : IDisposable
     {
         var transport = new NatsTransport("tls://example.invalid:4223");
         Assert.Throws<InvalidOperationException>(() => transport.TakeJobJson());
+    }
+
+    // --- klkbridge HTTPS API path (2026-11-29) ---
+
+    [Fact]
+    public void ApiJob_AllowlistedEcho_RunsAndCarriesStdout()
+    {
+        var outcome = ApiConsumer.HandleApiJob(
+            """{"id":"job-1","command":"echo hello api","approved":false,"reason":"test"}""",
+            _config);
+        Assert.True(outcome.Evaluated);
+        Assert.Equal("job-1", outcome.JobId);
+        Assert.Equal(0, outcome.ResultBody!["exit_code"]);
+        Assert.Contains("hello api", outcome.ResultBody["stdout"] as string);
+    }
+
+    [Fact]
+    public void ApiJob_Metacharacters_Rejected126NeverRuns()
+    {
+        var outcome = ApiConsumer.HandleApiJob(
+            """{"id":"job-2","command":"echo hi; rm -rf /","approved":true}""",
+            _config);
+        Assert.True(outcome.Evaluated);
+        Assert.Equal(126, outcome.ResultBody!["exit_code"]);
+        Assert.Equal("", outcome.ResultBody["stdout"]);
+    }
+
+    [Fact]
+    public void ApiJob_UnlistedWithoutApproved_Denied126()
+    {
+        var outcome = ApiConsumer.HandleApiJob(
+            """{"id":"job-3","command":"whoami","approved":false}""", _config);
+        Assert.True(outcome.Evaluated);
+        Assert.Equal(126, outcome.ResultBody!["exit_code"]);
+    }
+
+    [Fact]
+    public void ApiJob_Malformed_NeverReachesWrapper()
+    {
+        var before = File.Exists(_config.AuditLog)
+            ? File.ReadAllLines(_config.AuditLog).Length
+            : 0;
+        var badJson = ApiConsumer.HandleApiJob("{not json", _config);
+        Assert.False(badJson.Evaluated);
+        var noCommand = ApiConsumer.HandleApiJob("""{"id":"job-4"}""", _config);
+        Assert.False(noCommand.Evaluated);
+        var after = File.Exists(_config.AuditLog)
+            ? File.ReadAllLines(_config.AuditLog).Length
+            : 0;
+        Assert.Equal(before, after);
+    }
+
+    /// <summary>
+    /// In-process stub of the klkbridge API behind an HttpMessageHandler,
+    /// so the transport's poll/handle/post flow is tested end to end
+    /// without a socket (a live HttpListener variant was attempted and
+    /// is blocked by the build sandbox's TCP policy; the real server is
+    /// covered over real HTTP by the API's own Python test suite).
+    /// </summary>
+    private sealed class StubApiHandler : HttpMessageHandler
+    {
+        public string? PostedBody;
+        public string? PostedAuth;
+        private bool _claimed;
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (request.Method == HttpMethod.Get && path == "/jobs/next")
+            {
+                if (request.Headers.Authorization?.ToString() != "Bearer mac-test-token"
+                    || _claimed)
+                {
+                    return new HttpResponseMessage(
+                        _claimed ? HttpStatusCode.NoContent : HttpStatusCode.NotFound);
+                }
+                _claimed = true;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"id":"job-9","command":"echo via https","approved":false,"reason":"e2e"}""",
+                        Encoding.UTF8, "application/json"),
+                };
+            }
+            if (request.Method == HttpMethod.Post && path == "/jobs/job-9/result")
+            {
+                PostedAuth = request.Headers.Authorization?.ToString();
+                PostedBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+    }
+
+    [Fact]
+    public async Task HttpsTransport_PollHandlePost_EndToEnd()
+    {
+        var handler = new StubApiHandler();
+        var tokenFile = Path.Combine(_dir, "mac_token");
+        File.WriteAllText(tokenFile, "mac-test-token\n");
+        var transport = new HttpsTransport(
+            "https://bridge.example.internal", tokenFile, new HttpClient(handler));
+        var handled = await BridgeClientConfig.PollApiOnceAsync(transport, _config);
+        Assert.Equal(1, handled);
+        Assert.Equal("Bearer mac-test-token", handler.PostedAuth);
+        using var doc = JsonDocument.Parse(handler.PostedBody!);
+        Assert.Equal(0, doc.RootElement.GetProperty("exit_code").GetInt32());
+        Assert.Contains("via https", doc.RootElement.GetProperty("stdout").GetString());
+        var handledAgain = await BridgeClientConfig.PollApiOnceAsync(transport, _config);
+        Assert.Equal(0, handledAgain);
     }
 }

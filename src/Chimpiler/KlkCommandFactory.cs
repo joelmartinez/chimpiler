@@ -80,19 +80,27 @@ internal static class KlkCommandFactory
     private static Command CreateRunOnce()
     {
         var command = new Command("run-once",
-            "Drain the job spool once: verify each signed job, run it through the wrapper core, post results back");
-        var configOption = ConfigOption("Path to the bridge client config JSON (spool, pinned public key, wrapper config, seen store)");
+            "Drain the job queue once: take each job, run it through the wrapper core, post results back (HTTPS API when the config carries api fields, otherwise the local signed-job spool)");
+        var configOption = ConfigOption("Path to the bridge client config JSON (api fields or spool fields, plus wrapper config)");
         command.AddOption(configOption);
 
-        command.SetHandler((string configPath) =>
+        command.SetHandler(async (string configPath) =>
         {
             try
             {
                 var client = BridgeClientConfig.Load(configPath);
-                var transport = new FileTransport(client.SpoolDir);
-                var seen = new SeenStore(client.SeenStorePath);
-                var config = WrapperCore.LoadConfig(client.WrapperConfigPath);
-                var handled = Consumer.Drain(transport, client.PublicKey, seen, config);
+                int handled;
+                if (client.UseApi)
+                {
+                    handled = await client.RunApiOnceAsync(log: Console.Out);
+                }
+                else
+                {
+                    var transport = new FileTransport(client.SpoolDir!);
+                    var seen = new SeenStore(client.SeenStorePath!);
+                    var config = WrapperCore.LoadConfig(client.WrapperConfigPath);
+                    handled = Consumer.Drain(transport, client.PublicKey, seen, config);
+                }
                 Console.WriteLine($"Handled {handled} job(s).");
             }
             catch (Exception ex)
@@ -108,8 +116,8 @@ internal static class KlkCommandFactory
     private static Command CreateDaemon()
     {
         var command = new Command("daemon",
-            "Poll the job spool continuously (this is the command launchd runs on the Mac)");
-        var configOption = ConfigOption("Path to the bridge client config JSON (spool, pinned public key, wrapper config, seen store)");
+            "Poll the job queue continuously (this is the command launchd runs on the Mac)");
+        var configOption = ConfigOption("Path to the bridge client config JSON (api fields or spool fields, plus wrapper config)");
         command.AddOption(configOption);
 
         command.SetHandler(async (string configPath) =>

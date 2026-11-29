@@ -1,10 +1,8 @@
 # `chimpiler klk` — KLK client (klkbridge)
 
 The client for KLK, served by the klkbridge job queue. It runs on the owner's machine (the
-first deployment is a Mac). It takes signed jobs from a job queue,
-verifies each one (Ed25519 signature against a
-pinned publisher public key, expiry, one-time nonce), hands the
-command to the wrapper core, and posts the result back.
+first deployment is a Mac). It polls the klkbridge HTTPS API for jobs,
+hands each command to the wrapper core, and posts the result back.
 
 Safety rules, enforced on the Mac, identical to the tested Python
 reference implementation:
@@ -16,13 +14,39 @@ reference implementation:
   interpreters, privilege tools, and tools that run other programs
   can never be allowlisted, and are refused even with an approval
   claim. There is no sudo.
-- A command not on the allowlist runs only when the signed job
-  carries the publisher's claim that the owner approved that exact
-  command in chat. The Mac cannot verify that claim; every attempt
-  (run, denied, rejected) appends one JSON record to the audit log,
-  which is the check.
-- A verified job is recorded in the one-time seen store BEFORE it
-  runs, so a redelivered job can never run twice.
+- A command not on the allowlist runs only when the job carries the
+  claim that the owner approved that exact command in chat. The Mac
+  cannot verify that claim; every attempt (run, denied, rejected)
+  appends one JSON record to the audit log, which is the check.
+
+## Transport: the klkbridge HTTPS API
+
+The real transport is a simple HTTPS web API (Joel's direction,
+2026-11-29 — this superseded the earlier signed-job/NATS queue
+design). Four calls:
+
+| Call | Auth | Meaning |
+| --- | --- | --- |
+| `POST /jobs` | agent bearer token | enqueue `{command, approved, reason}` |
+| `GET /jobs/next` | Mac bearer token | claim the oldest queued job (200 with the job, 204 when empty) |
+| `POST /jobs/<id>/result` | Mac bearer token | post `{exit_code, stdout, stderr}` |
+| `GET /jobs/<id>` | agent bearer token | read a job's status and result |
+
+Plus an open health check, `GET /`. Tokens travel only in the
+`Authorization` header — never in URLs, never in logs. The Mac client
+reads its token from a token **file** at each use; the token value is
+never a config value.
+
+The daemon polls `GET /jobs/next` at the configured interval
+(default 5 s), handles one claimed job per poll (claiming is
+server-side), and posts the result. `run-once` polls until the queue
+reports empty, bounded by a few empty polls. A non-200/204 poll status
+is treated as "no job this cycle" and logged as a bare HTTP status.
+
+The older signed-job format (Ed25519 signature against a pinned
+publisher public key, expiry, one-time nonce, seen store) remains in
+place for the local file-spool transport below; API jobs are not
+signed — the bearer token and the Mac-side wrapper are the controls.
 
 ## Commands
 
@@ -31,7 +55,7 @@ reference implementation:
 chimpiler klk check --config wrapper.json "echo hello"
 chimpiler klk check --config wrapper.json --approved "some-tool --flag"
 
-# Drain the job spool once (verify, run, post results)
+# Drain the job queue once (run, post results)
 chimpiler klk run-once --config bridge.json
 
 # Poll continuously; this is what launchd runs on the Mac
@@ -46,7 +70,22 @@ bridge design — `allowlist` entries (`program`, `mode` of
 `workdir`, `audit_log`, and optional `timeout_secs` /
 `output_cap_bytes`.
 
-Bridge client config (`run-once` / `daemon --config`):
+Bridge client config (`run-once` / `daemon --config`) — API shape:
+
+```json
+{
+  "api_endpoint": "https://bridge.example.internal",
+  "mac_token_file": "/Users/bridge/.klk/mac_token",
+  "poll_interval_secs": 5,
+  "wrapper_config": "/Users/bridge/.klk/wrapper.json"
+}
+```
+
+`poll_interval_secs` is optional (default 5). The config is chosen by
+which fields are present: api fields select the HTTPS transport.
+
+Local test shape — the file spool, which stands in for the queue in
+local testing with signed jobs:
 
 ```json
 {
@@ -62,7 +101,9 @@ never values in these configs.
 
 ## Status
 
-The file-spool and in-memory transports work and are tested. The
-NATS (VPS queue) transport is an explicit stub that raises until the
-server queue is provisioned and the client is wired in. Installing
-this on a Mac is a separate, owner-approved step.
+The HTTPS API transport and the file-spool/in-memory transports work
+and are tested. The NATS transport class remains in the code as a
+stub that raises: the NATS design was superseded by Joel's
+2026-11-29 simple-HTTPS-API direction, and the stub is retained only
+as a historical placeholder. Installing this on a Mac is a separate,
+owner-approved step.
