@@ -127,18 +127,40 @@ jobs:
           version=$(find ./artifacts -maxdepth 1 -name 'Chimpiler.[0-9]*.nupkg' -printf '%f\n' | sed -E 's/^Chimpiler\.([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\.nupkg$/\1/' | head -n 1)
           test -n "$version"
           package_url="https://api.nuget.org/v3-flatcontainer/chimpiler/$version/chimpiler.$version.nupkg"
+
+          # Phase 1: wait for NuGet validation to finish. The package file only
+          # appears in the flat container once validation completes, which took
+          # ~35 minutes for the CLI package on 2026-12-01 (the old loop's
+          # 20-minute budget expired minutes before the package landed and
+          # marked a good release as failed). Probe with a HEAD request only —
+          # cheap, no download, no tool-install attempt — every 30 seconds for
+          # up to 60 minutes.
+          found=0
           for attempt in {1..120}; do
+            if curl --fail --silent --head --output /dev/null "$package_url"; then
+              found=1
+              break
+            fi
+            sleep 30
+          done
+          if [ "$found" -ne 1 ]; then
+            echo "Chimpiler $version did not appear on NuGet.org after 60 minutes of probing; treating the publish as failed." >&2
+            exit 1
+          fi
+
+          # Phase 2: the search/registration index can lag the package file, so
+          # retry the install itself a bounded number of times now that the
+          # file is known to exist.
+          for attempt in {1..20}; do
             rm -rf ./published-tool-smoke
-            if curl --fail --silent --show-error --output /dev/null "$package_url" \
-              && dotnet tool install --tool-path ./published-tool-smoke Chimpiler --version "$version" --add-source "https://api.nuget.org/v3/index.json" --ignore-failed-sources; then
+            if dotnet tool install --tool-path ./published-tool-smoke Chimpiler --version "$version" --add-source "https://api.nuget.org/v3/index.json" --ignore-failed-sources; then
               ./published-tool-smoke/chimpiler kb --help
               ./published-tool-smoke/chimpiler dacpac --help
               ./published-tool-smoke/chimpiler dacpac apply --help
               exit 0
             fi
-
-            sleep 10
+            sleep 30
           done
 
-          echo "Chimpiler $version was not available from NuGet.org after 20 minutes." >&2
+          echo "Chimpiler $version is published on NuGet.org but could not be installed after 20 attempts." >&2
           exit 1
