@@ -2,13 +2,20 @@
 """klkbridge API: a tiny HTTPS job queue between an agent and a machine
 running the chimpiler klk client.
 
-Four calls, two bearer tokens, one JSON store on the /data volume:
+Six calls, two bearer tokens, one JSON store on the /data volume:
 
   POST /jobs            (agent token)  enqueue {command, approved, reason}
   GET  /jobs/next       (mac token)    claim the oldest queued job
   POST /jobs/<id>/result (mac token)   post {exit_code, stdout, stderr}
   GET  /jobs/<id>       (agent token)  read a job's status and result
+  POST /jobs/<id>/cancel (agent token) cancel a queued or claimed job
+  GET  /status          (agent token)  mac presence + queue counts
   GET  /                (no auth)      health check for the deploy template
+
+Every mac poll of /jobs/next stamps mac_last_seen in the store, so an
+agent can tell whether the machine is awake before posting. Cancelling
+a queued job retires it unclaimed; cancelling a claimed job marks it
+cancel-requested and its posted result is discarded, ending cancelled.
 
 Tokens are read from Swarm secret files (/run/secrets/agent_token and
 /run/secrets/mac_token); KLK_SECRETS_DIR overrides the directory for
@@ -112,15 +119,57 @@ class Store:
         self.path = path
         self.lock = threading.Lock()
         self.jobs = []
+        self.mac_last_seen = None
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as fh:
-                self.jobs = json.load(fh)
+                stored = json.load(fh)
+            if isinstance(stored, list):
+                # Legacy shape: the file was a bare list of jobs.
+                self.jobs = stored
+            else:
+                self.jobs = stored.get("jobs", [])
+                self.mac_last_seen = stored.get("mac_last_seen")
 
     def save(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.jobs, fh)
+            json.dump({"jobs": self.jobs,
+                       "mac_last_seen": self.mac_last_seen}, fh)
         os.replace(tmp, self.path)
+
+    def touch_mac(self):
+        with self.lock:
+            self.mac_last_seen = int(time.time())
+            self.save()
+
+    def status(self):
+        with self.lock:
+            return {
+                "mac_last_seen": self.mac_last_seen,
+                "queued": sum(1 for j in self.jobs
+                              if j["status"] == "queued"),
+                "claimed": sum(1 for j in self.jobs
+                               if j["status"] == "claimed"),
+                "server_time": int(time.time()),
+            }
+
+    def cancel(self, job_id):
+        """Cancel a job. Queued jobs retire at once and are never
+        handed out; claimed jobs are marked cancel-requested and end
+        cancelled when their result posts (see finish). Done and
+        already-cancelled jobs are returned unchanged."""
+        with self.lock:
+            for job in self.jobs:
+                if job["id"] == job_id:
+                    if job["status"] == "queued":
+                        job["status"] = "cancelled"
+                        job["finished_at"] = int(time.time())
+                        self.save()
+                    elif job["status"] == "claimed":
+                        job["cancel_requested"] = True
+                        self.save()
+                    return job
+            return None
 
     def add(self, command, approved, reason):
         with self.lock:
@@ -155,8 +204,17 @@ class Store:
                 if job["id"] == job_id:
                     if job["status"] != "claimed":
                         return None, job["status"]
-                    job["status"] = "done"
                     job["finished_at"] = int(time.time())
+                    if job.get("cancel_requested"):
+                        # The agent cancelled while the mac held the
+                        # job: the posted result is discarded and the
+                        # job ends cancelled, never done.
+                        job["status"] = "cancelled"
+                        job["result"] = None
+                        job["result_discarded"] = True
+                        self.save()
+                        return job, "cancelled"
+                    job["status"] = "done"
                     job["result"] = result
                     self.save()
                     return job, "done"
@@ -175,9 +233,12 @@ TOKENS = {}
 
 
 def public(job):
-    return {k: job[k] for k in ("id", "command", "approved", "reason",
+    view = {k: job[k] for k in ("id", "command", "approved", "reason",
                                 "status", "created_at", "claimed_at",
                                 "finished_at", "result")}
+    view["cancel_requested"] = bool(job.get("cancel_requested"))
+    view["result_discarded"] = bool(job.get("result_discarded"))
+    return view
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -245,10 +306,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/jobs/next":
             if not self._auth("mac"):
                 return self._send(404, GENERIC_404)
+            STORE.touch_mac()
             job = STORE.claim_next()
             if job is None:
                 return self._send(204)
             return self._send(200, public(job))
+        if self.path == "/status":
+            if not self._auth("agent"):
+                return self._send(404, GENERIC_404)
+            return self._send(200, STORE.status())
         if self.path.startswith("/jobs/"):
             if not self._auth("agent"):
                 return self._send(404, GENERIC_404)
@@ -292,6 +358,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, GENERIC_404)
             if job is None:
                 return self._send(409, {"error": f"job is {state}"})
+            return self._send(200, public(job))
+        if self.path.startswith("/jobs/") and self.path.endswith("/cancel"):
+            if not self._auth("agent"):
+                return self._send(404, GENERIC_404)
+            job_id = self.path[len("/jobs/"):-len("/cancel")]
+            job = STORE.cancel(job_id)
+            if job is None:
+                return self._send(404, GENERIC_404)
             return self._send(200, public(job))
         return self._send(404, GENERIC_404)
 

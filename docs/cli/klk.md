@@ -23,7 +23,7 @@ reference implementation:
 
 The real transport is a simple HTTPS web API (Joel's direction,
 2026-11-29 — this superseded the earlier signed-job/NATS queue
-design). Four calls:
+design). Six calls:
 
 | Call | Auth | Meaning |
 | --- | --- | --- |
@@ -31,8 +31,32 @@ design). Four calls:
 | `GET /jobs/next` | Mac bearer token | claim the oldest queued job (200 with the job, 204 when empty) |
 | `POST /jobs/<id>/result` | Mac bearer token | post `{exit_code, stdout, stderr}` |
 | `GET /jobs/<id>` | agent bearer token | read a job's status and result |
+| `POST /jobs/<id>/cancel` | agent bearer token | cancel a queued or claimed job |
+| `GET /status` | agent bearer token | Mac presence and queue counts |
 
-Plus an open health check, `GET /`. Tokens travel only in the
+Plus an open health check, `GET /`, which returns only `{"ok": true}`
+— presence and queue state are never visible without the agent
+token, and the Mac token cannot read them either.
+
+Every Mac poll of `GET /jobs/next` stamps `mac_last_seen` in the
+service's store. `GET /status` returns it with the queued and claimed
+counts and the server's own time, so an agent can tell whether the
+machine is awake — and how stale the last sighting is — before
+posting a job. A job posted while the machine is off simply waits in
+the queue.
+
+Cancellation is the agent's retract for a posted job. Cancelling a
+**queued** job retires it on the spot: it is never handed out.
+Cancelling a **claimed** job cannot stop a command the Mac may
+already be running; the job is marked cancel-requested, and when its
+result posts the result is discarded and the job ends `cancelled`
+with `result_discarded` set, so the record says plainly that the
+output was thrown away. Cancelling a done or already-cancelled job
+changes nothing and reports the job's current status. Either way the
+call answers 200 with the job; an unknown id gets the same generic
+404 as everything else unauthenticated or unknown.
+
+Tokens travel only in the
 `Authorization` header — never in URLs, never in logs. The Mac client
 reads its token from a token **file** at each use; the token value is
 never a config value.

@@ -2,7 +2,7 @@
 
 The companion service for `chimpiler klk`. The klk client on a machine
 polls this service for jobs; an agent posts jobs and reads back results.
-It is a plain HTTPS job queue: four calls, two bearer tokens, one JSON
+It is a plain HTTPS job queue: six calls, two bearer tokens, one JSON
 store on a data volume. No custom protocol.
 
 ## The calls
@@ -13,7 +13,17 @@ store on a data volume. No custom protocol.
 | `GET /jobs/next` | mac | Claim the oldest queued job |
 | `POST /jobs/<id>/result` | mac | Post the result: `{exit_code, stdout, stderr}` |
 | `GET /jobs/<id>` | agent | Read a job's status and result |
+| `POST /jobs/<id>/cancel` | agent | Cancel a queued or claimed job |
+| `GET /status` | agent | Mac presence (`mac_last_seen`) and queue counts |
 | `GET /` | none | Health check; returns only `{"ok": true}` |
+
+Presence: every mac poll stamps `mac_last_seen` in the store, and
+`GET /status` returns it with the queued/claimed counts and the
+server time, so an agent can tell whether the machine is awake
+before posting. Cancellation: a cancelled queued job is never handed
+out; a cancelled claimed job is marked cancel-requested, its posted
+result is discarded, and it ends `cancelled` with `result_discarded`
+set. Cancelling a done or already-cancelled job reports it unchanged.
 
 The client-side contract (allowlist, approval for anything not on it,
 logging of every run) lives in the klk client, not here. This service
