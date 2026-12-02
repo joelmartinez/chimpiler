@@ -95,7 +95,9 @@ public static class ApiConsumer
         public Dictionary<string, object?>? ResultBody { get; init; }
     }
 
-    public static Outcome HandleApiJob(string jobJson, WrapperCore.Config config)
+    public static Outcome HandleApiJob(string jobJson, WrapperCore.Config config,
+        string? opsStagingDir = null, OpsCore.IStepRunner? opsRunner = null,
+        IReadOnlyList<string>? opsAllowedDirs = null)
     {
         string? jobId = null;
         try
@@ -122,6 +124,26 @@ public static class ApiConsumer
             }
             var approved = root.TryGetProperty("approved", out var ap)
                 && ap.ValueKind == JsonValueKind.True;
+            if (OpsJob.IsOpsJob(cmd.GetString()))
+            {
+                // Ops jobs route to the fixed-menu ops runner, never
+                // to the wrapper core (see OpsJob).
+                var ops = OpsJob.Evaluate(
+                    cmd.GetString()!, approved,
+                    opsStagingDir ?? OpsJob.DefaultStagingDir,
+                    opsRunner, opsAllowedDirs);
+                return new Outcome
+                {
+                    JobId = jobId,
+                    Evaluated = true,
+                    ResultBody = new Dictionary<string, object?>
+                    {
+                        ["exit_code"] = ops.ExitCode,
+                        ["stdout"] = ops.Stdout,
+                        ["stderr"] = ops.Stderr,
+                    },
+                };
+            }
             var result = WrapperCore.Evaluate(
                 config, cmd.GetString(), approved, source: "queue");
             // Mirror the CLI exit-code mapping: denied/rejected verdicts

@@ -124,7 +124,9 @@ public sealed class NatsTransport : IJobTransport
 public static class Consumer
 {
     public static Dictionary<string, object?> HandleOneJob(
-        string jobJson, byte[] publicKey, SeenStore seen, WrapperCore.Config config)
+        string jobJson, byte[] publicKey, SeenStore seen, WrapperCore.Config config,
+        string? opsStagingDir = null, OpsCore.IStepRunner? opsRunner = null,
+        IReadOnlyList<string>? opsAllowedDirs = null)
     {
         JsonDocument? doc = null;
         string? jobId = null;
@@ -145,10 +147,36 @@ public static class Consumer
                 }
             }
             var job = JobFormat.VerifyJob(root, publicKey, seen);
+            var command = job.GetProperty("command").GetString();
+            var approved = job.GetProperty("approved").GetBoolean();
+            if (OpsJob.IsOpsJob(command))
+            {
+                // Ops jobs route to the fixed-menu ops runner, never
+                // to the wrapper core (see OpsJob).
+                var ops = OpsJob.Evaluate(
+                    command!, approved,
+                    opsStagingDir ?? OpsJob.DefaultStagingDir,
+                    opsRunner, opsAllowedDirs);
+                return new Dictionary<string, object?>
+                {
+                    ["job_id"] = job.GetProperty("job_id").GetString(),
+                    ["nonce"] = job.GetProperty("nonce").GetString(),
+                    ["status"] = "done",
+                    ["verdict"] = ops.Verdict,
+                    ["reason"] = ops.Reason,
+                    ["exit_code"] = ops.ExitCode,
+                    ["stdout"] = ops.Stdout,
+                    ["stderr"] = ops.Stderr,
+                    ["stdout_truncated"] = false,
+                    ["stderr_truncated"] = false,
+                    ["duration_ms"] = 0L,
+                    ["finished_at"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                };
+            }
             var result = WrapperCore.Evaluate(
                 config,
-                job.GetProperty("command").GetString(),
-                approved: job.GetProperty("approved").GetBoolean(),
+                command,
+                approved: approved,
                 source: "queue");
             return new Dictionary<string, object?>
             {
@@ -196,7 +224,7 @@ public static class Consumer
 
     /// <summary>Process every queued job once; returns how many were handled.</summary>
     public static int Drain(IJobTransport transport, byte[] publicKey, SeenStore seen,
-        WrapperCore.Config config)
+        WrapperCore.Config config, string? opsStagingDir = null)
     {
         var handled = 0;
         while (true)
@@ -206,7 +234,7 @@ public static class Consumer
             {
                 return handled;
             }
-            var result = HandleOneJob(jobJson, publicKey, seen, config);
+            var result = HandleOneJob(jobJson, publicKey, seen, config, opsStagingDir);
             if (result["job_id"] is string)
             {
                 transport.PutResult(result);
@@ -237,6 +265,13 @@ public sealed class BridgeClientConfig
 
     public required string WrapperConfigPath { get; init; }
 
+    /// <summary>
+    /// Where ops jobs' install-file reads staged files from. Optional
+    /// in the config file (ops_staging_dir); defaults to the ops
+    /// runner's staging directory (see OpsJob.DefaultStagingDir).
+    /// </summary>
+    public string OpsStagingDir { get; init; } = OpsJob.DefaultStagingDir;
+
     public bool UseApi => ApiEndpoint is not null;
 
     public static BridgeClientConfig Load(string path)
@@ -257,6 +292,7 @@ public sealed class BridgeClientConfig
             SeenStorePath = Get("seen_store"),
             ApiEndpoint = Get("api_endpoint"),
             MacTokenFile = Get("mac_token_file"),
+            OpsStagingDir = Get("ops_staging_dir") ?? OpsJob.DefaultStagingDir,
             PollIntervalSecs =
                 raw.TryGetProperty("poll_interval_secs", out var p)
                 && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var secs)
@@ -301,7 +337,7 @@ public sealed class BridgeClientConfig
             {
                 try
                 {
-                    var handled = await PollApiOnceAsync(transport, config, log, cancellationToken);
+                    var handled = await PollApiOnceAsync(transport, config, log, cancellationToken, OpsStagingDir);
                     if (handled > 0)
                     {
                         log?.WriteLine($"klk daemon: handled {handled} job(s)");
@@ -334,7 +370,7 @@ public sealed class BridgeClientConfig
         log?.WriteLine($"klk daemon: watching spool {SpoolDir}");
         while (!cancellationToken.IsCancellationRequested)
         {
-            var handled = Consumer.Drain(spool, PublicKey, seen, config);
+            var handled = Consumer.Drain(spool, PublicKey, seen, config, OpsStagingDir);
             if (handled > 0)
             {
                 log?.WriteLine($"klk daemon: handled {handled} job(s)");
@@ -358,15 +394,16 @@ public sealed class BridgeClientConfig
     /// </summary>
     public static async Task<int> PollApiOnceAsync(HttpsTransport transport,
         WrapperCore.Config config, TextWriter? log = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, string? opsStagingDir = null)
     {
-        var (handled, _) = await PollApiCycleAsync(transport, config, log, cancellationToken);
+        var (handled, _) = await PollApiCycleAsync(
+            transport, config, log, cancellationToken, opsStagingDir);
         return handled;
     }
 
     private static async Task<(int Handled, bool Empty)> PollApiCycleAsync(
         HttpsTransport transport, WrapperCore.Config config, TextWriter? log,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? opsStagingDir = null)
     {
         var (status, jobJson) = await transport.PollNextAsync(cancellationToken);
         if (status == 204)
@@ -378,7 +415,7 @@ public sealed class BridgeClientConfig
             log?.WriteLine($"klk: poll returned HTTP {status}; no job this cycle");
             return (0, true);
         }
-        var outcome = ApiConsumer.HandleApiJob(jobJson, config);
+        var outcome = ApiConsumer.HandleApiJob(jobJson, config, opsStagingDir);
         if (!outcome.Evaluated || outcome.JobId is null || outcome.ResultBody is null)
         {
             log?.WriteLine($"klk: malformed API job not run: {outcome.Error}");
@@ -407,7 +444,7 @@ public sealed class BridgeClientConfig
         while (empty < maxEmptyPolls)
         {
             var (n, wasEmpty) = await PollApiCycleAsync(
-                transport, config, log, cancellationToken);
+                transport, config, log, cancellationToken, OpsStagingDir);
             handled += n;
             empty = wasEmpty ? empty + 1 : 0;
         }

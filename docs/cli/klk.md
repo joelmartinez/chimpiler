@@ -156,6 +156,16 @@ chimpiler ops run sshd-test-and-reload
 staged files from `~/klk-staging` unless `--staging-dir` says
 otherwise.
 
+Queued jobs reach the same runner: a job whose command string is
+`ops <operation> [args...]` is routed by both bridge handlers (the
+HTTPS API handler and the signed-spool consumer) to the ops runner
+instead of the wrapper core. Ops jobs are privileged, so they run
+only when the job carries the owner's approval of the named
+operation (the job's `approved` flag); an unapproved ops job is
+denied with exit 126 and nothing runs. There is no allowlist path
+for ops. The bridge client config may name the staging directory
+with `ops_staging_dir`; it defaults to `~/klk-staging`.
+
 ## Status
 
 The HTTPS API transport and the file-spool/in-memory transports work

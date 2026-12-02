@@ -99,7 +99,8 @@ internal static class KlkCommandFactory
                     var transport = new FileTransport(client.SpoolDir!);
                     var seen = new SeenStore(client.SeenStorePath!);
                     var config = WrapperCore.LoadConfig(client.WrapperConfigPath);
-                    handled = Consumer.Drain(transport, client.PublicKey, seen, config);
+                    handled = Consumer.Drain(transport, client.PublicKey, seen, config,
+                        client.OpsStagingDir);
                 }
                 Console.WriteLine($"Handled {handled} job(s).");
             }
