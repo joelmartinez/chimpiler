@@ -43,6 +43,9 @@ class Program
         // Create the klk command
         rootCommand.AddCommand(KlkCommandFactory.Create());
 
+        // Create the ops command (KLK ops runner: fixed menu, no shell)
+        rootCommand.AddCommand(OpsCommandFactory.Create());
+
         // Create the help command
         var helpCommand = CreateHelpCommand(rootCommand);
         rootCommand.AddCommand(helpCommand);
@@ -96,6 +99,7 @@ class Program
         Console.WriteLine("  clawcker      Manage local OpenClaw instances using Docker");
         Console.WriteLine("  kb            Agent-ready local GraphRAG knowledge base backed by SQLite");
         Console.WriteLine("  klk   KLK client: signed, allowlist-checked commands (no shell)");
+        Console.WriteLine("  ops   KLK ops runner: named, fixed server operations (no shell)");
         Console.WriteLine("  help          Display help information for Chimpiler or a specific subcommand");
         Console.WriteLine();
         Console.WriteLine("Options:");

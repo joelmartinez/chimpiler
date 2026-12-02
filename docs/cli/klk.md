@@ -123,6 +123,39 @@ local testing with signed jobs:
 Queue credentials are files the bridge user alone can read; they are
 never values in these configs.
 
+## `chimpiler ops` — the ops runner (fixed menu)
+
+Server operations that used to need the owner at a terminal are a
+fixed menu of named, compiled-in operations instead. A job string
+carries only an operation name plus constrained arguments — never a
+command — so approval in chat is approval of a named operation, and
+`ssh` stays a blocked program in the wrapper core above.
+
+Menu v1:
+
+| Operation | Arguments | What runs |
+| --- | --- | --- |
+| `install-file` | staged file name, destination directory, SHA-256 | One fixed `install` step, and only after the staged file's bytes hash to the approved SHA-256 — a mismatch installs nothing |
+| `sshd-test-and-reload` | none | `sshd -t`, then a reload only if the test passes |
+| `ghcr-login` | none | The root-owned login script at a fixed path, which refreshes the server's GHCR login from its token file |
+
+Install destinations are limited to `/usr/local/sbin`,
+`/etc/ssh/sshd_config.d`, and `/etc/codecube-sites`; the staged file
+name must be a plain file name (no paths, no traversal). Steps run
+directly with no shell, in order, stopping at the first failure, and
+each operation reports its steps and outcome back as its result.
+
+```bash
+chimpiler ops list
+chimpiler ops plan install-file codecube-sites-root /usr/local/sbin <sha256-hex>
+chimpiler ops run sshd-test-and-reload
+```
+
+`plan` validates and prints the fixed steps without executing.
+`run` executes on the host it is invoked on; install-file reads
+staged files from `~/klk-staging` unless `--staging-dir` says
+otherwise.
+
 ## Status
 
 The HTTPS API transport and the file-spool/in-memory transports work
