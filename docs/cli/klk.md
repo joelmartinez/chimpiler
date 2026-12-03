@@ -13,7 +13,11 @@ reference implementation:
 - An allowlist decides what runs without approval. Shells,
   interpreters, privilege tools, and tools that run other programs
   can never be allowlisted, and are refused even with an approval
-  claim. There is no sudo.
+  claim. There is no sudo. One exception, at the owner's direction:
+  the owner's config may name blocked programs under
+  `approved_programs` — any of them — which lets jobs carrying the
+  owner's approval claim run the named ones (the allowlist still
+  cannot name them, and unapproved jobs are still refused).
 - A command not on the allowlist runs only when the job carries the
   claim that the owner approved that exact command in chat. The Mac
   cannot verify that claim; every attempt (run, denied, rejected)
@@ -92,7 +96,11 @@ Wrapper config (`check --config`): the allowlist format from the
 bridge design — `allowlist` entries (`program`, `mode` of
 `any|none|exact|constrained`, plus per-entry argument rules),
 `workdir`, `audit_log`, and optional `timeout_secs` /
-`output_cap_bytes`.
+`output_cap_bytes`. An optional `approved_programs` array may name
+any blocked programs the owner wants open to approved jobs (see
+the exception above). Jobs also run with
+the account's home directory in their environment, which tools
+such as brew and git expect.
 
 Bridge client config (`run-once` / `daemon --config`) — API shape:
 

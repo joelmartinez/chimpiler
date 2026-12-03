@@ -12,7 +12,8 @@ namespace Chimpiler.Bridge;
 /// whether it may run, and runs it with NO shell. See the Python file
 /// for the full rule commentary; the rules are identical:
 /// metacharacters reject outright, blocked programs never run (even
-/// with an approval claim), execution is direct with a fixed workdir,
+/// with an approval claim) apart from the owner's approved_programs
+/// exception, execution is direct with a fixed workdir,
 /// a scrubbed environment, a timeout and output caps, and every
 /// attempt appends exactly one JSON record to the audit log.
 /// </summary>
@@ -32,6 +33,16 @@ public static class WrapperCore
         "ssh", "scp", "sftp", "nc", "netcat", "curl", "wget",
         "vi", "vim", "nvim", "nano", "emacs", "less", "more", "man",
     };
+
+    /// <summary>
+    /// The owner's config may open up blocked programs by naming
+    /// them in its "approved_programs" list (owner's direction,
+    /// 2026-12-02: the list may name anything the owner wants).
+    /// A named program runs only on jobs that carry the owner's
+    /// approval claim; the allowlist still cannot name it, and
+    /// unapproved jobs are still refused. Programs the config does
+    /// not name stay blocked in every case.
+    /// </summary>
 
     private static readonly Dictionary<string, HashSet<string>> HardDeniedArgs = new()
     {
@@ -67,6 +78,7 @@ public static class WrapperCore
     public sealed class Config
     {
         public required Dictionary<string, AllowEntry> Entries { get; init; }
+        public HashSet<string> ApprovedPrograms { get; init; } = new();
         public required string Workdir { get; init; }
         public required string AuditLog { get; init; }
         public double TimeoutSecs { get; init; } = DefaultTimeoutSecs;
@@ -124,9 +136,18 @@ public static class WrapperCore
             }
             entries[entry.Program] = entry;
         }
+        var approvedPrograms = new HashSet<string>();
+        if (raw.TryGetProperty("approved_programs", out var ap) && ap.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in ap.EnumerateArray())
+            {
+                approvedPrograms.Add(Path.GetFileName(item.GetString()!));
+            }
+        }
         return new Config
         {
             Entries = entries,
+            ApprovedPrograms = approvedPrograms,
             Workdir = raw.GetProperty("workdir").GetString()!,
             AuditLog = raw.GetProperty("audit_log").GetString()!,
             TimeoutSecs = GetDouble(raw, "timeout_secs") ?? DefaultTimeoutSecs,
@@ -296,13 +317,26 @@ public static class WrapperCore
         return reason is not null ? (null, reason) : (entry, "");
     }
 
-    private static Dictionary<string, string> BuildEnv() => new()
+    private static Dictionary<string, string> BuildEnv()
     {
-        ["PATH"] = SafePath,
-        ["LANG"] = "en_US.UTF-8",
-        ["LC_ALL"] = "en_US.UTF-8",
-        ["TERM"] = "dumb",
-    };
+        var env = new Dictionary<string, string>
+        {
+            ["PATH"] = SafePath,
+            ["LANG"] = "en_US.UTF-8",
+            ["LC_ALL"] = "en_US.UTF-8",
+            ["TERM"] = "dumb",
+        };
+        // Programs the owner runs through the bridge (brew, git)
+        // expect the account's home directory in the environment;
+        // the daemon's own environment does not carry it, so supply
+        // the profile path of the account the client runs as.
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(home))
+        {
+            env["HOME"] = home;
+        }
+        return env;
+    }
 
     private static (string Text, bool Truncated) Cap(byte[] data, int cap)
     {
@@ -387,7 +421,8 @@ public static class WrapperCore
 
         var program = argv[0];
         var baseName = Path.GetFileName(program);
-        if (BlockedPrograms.Contains(baseName))
+        if (BlockedPrograms.Contains(baseName)
+            && !(approved && config.ApprovedPrograms.Contains(baseName)))
         {
             return new Result
             {

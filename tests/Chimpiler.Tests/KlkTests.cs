@@ -171,6 +171,67 @@ public class KlkTests : IDisposable
         Assert.Throws<InvalidDataException>(() => WrapperCore.LoadConfigJson(json));
     }
 
+    private WrapperCore.Config ConfigWithApprovedPrograms(string approvedProgramsJson)
+    {
+        var json = $$"""
+            {
+              "workdir": "{{_dir}}",
+              "audit_log": "{{Path.Combine(_dir, "audit.jsonl")}}",
+              "timeout_secs": 5,
+              "output_cap_bytes": 65536,
+              "allowlist": [ { "program": "echo", "mode": "any" } ],
+              "approved_programs": {{approvedProgramsJson}}
+            }
+            """;
+        return WrapperCore.LoadConfigJson(json);
+    }
+
+    [Fact]
+    public void ApprovedPrograms_GitRuns_WithConfigAndApproval()
+    {
+        var config = ConfigWithApprovedPrograms("""["git", "curl"]""");
+        var result = WrapperCore.Evaluate(config, "git --version", approved: true);
+        Assert.Equal("approved", result.Verdict);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("git version", result.Stdout);
+    }
+
+    [Fact]
+    public void ApprovedPrograms_GitStillRejected_WithoutApproval()
+    {
+        var config = ConfigWithApprovedPrograms("""["git", "curl"]""");
+        var result = WrapperCore.Evaluate(config, "git --version", approved: false);
+        Assert.Equal("rejected", result.Verdict);
+    }
+
+    [Fact]
+    public void ApprovedPrograms_NotOpenedByDefault()
+    {
+        var result = WrapperCore.Evaluate(_config, "curl --version", approved: true);
+        Assert.Equal("rejected", result.Verdict);
+    }
+
+    [Theory]
+    [InlineData("ssh")]
+    [InlineData("python3")]
+    [InlineData("env")]
+    public void Config_ApprovedPrograms_AcceptsAnyName(string name)
+    {
+        // The owner's call (2026-12-02): the list may name anything.
+        // Loading must not refuse a name; the approval claim on the
+        // job remains the gate that decides whether it runs.
+        var config = ConfigWithApprovedPrograms($"""["{name}"]""");
+        Assert.Contains(name, config.ApprovedPrograms);
+    }
+
+    [Fact]
+    public void Config_ApprovedPrograms_LoadsNamed()
+    {
+        var config = ConfigWithApprovedPrograms("""["git"]""");
+        Assert.Contains("git", config.ApprovedPrograms);
+        Assert.DoesNotContain("curl", config.ApprovedPrograms);
+    }
+
     [Fact]
     public void FindExecEscape_Denied()
     {
