@@ -19,6 +19,7 @@
     <EmbeddedResource Include="..\..\docs\cli\dacpac.md" Link="Resources\dacpac.md" />
     <EmbeddedResource Include="..\..\docs\cli\kb.md" Link="Resources\kb.md" />
     <EmbeddedResource Include="..\..\docs\cli\klk.md" Link="Resources\klk.md" />
+    <EmbeddedResource Include="..\..\docs\cli\klk-agent-guide.md" Link="Resources\klk-agent-guide.md" />
   </ItemGroup>
 
   <ItemGroup>
