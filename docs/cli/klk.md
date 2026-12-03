@@ -86,8 +86,15 @@ chimpiler klk check --config wrapper.json --approved "some-tool --flag"
 # Drain the job queue once (run, post results)
 chimpiler klk run-once --config bridge.json
 
-# Poll continuously; this is what launchd runs on the Mac
+# Poll continuously; this is what the OS service runs
 chimpiler klk daemon --config bridge.json
+
+# One-command setup (after installing the tool): configs, token, service
+chimpiler klk setup https://bridge.example.internal
+
+# Remove the service registration (configs kept unless --purge-configs)
+chimpiler klk setup --remove
+chimpiler klk setup --remove --purge-configs
 ```
 
 ## Config files
@@ -130,6 +137,77 @@ local testing with signed jobs:
 
 Queue credentials are files the bridge user alone can read; they are
 never values in these configs.
+
+## Setup: `chimpiler klk setup`
+
+Installing the tool is the only manual step left. Everything Joel
+originally did by hand on 2026-12-01 — creating `~/.klk`, writing
+both configs, placing the client token, hand-writing the launchd
+plist and loading it — is now one command, run by the owner on the
+machine being set up:
+
+```bash
+dotnet tool install --global Chimpiler
+chimpiler klk setup https://bridge.example.internal
+```
+
+Setup resolves the installed tool's own path, then:
+
+1. Creates the config directory (`~/.klk` on macOS and Linux,
+   `%USERPROFILE%\.klk` on Windows) and writes `bridge.json` and
+   `wrapper.json` from the templates above. The wrapper template
+   carries the standing default allowlist (`echo` any, `pwd` none,
+   `hostname` none, `whoami` none, `date` any).
+2. Takes the client token once at a hidden (no-echo) prompt and
+   writes it to the token file with owner-only permissions (mode
+   0600 on Unix; on Windows the file sits in the owner's profile
+   directory, whose default ACL restricts it to the owner). The
+   token is never echoed, logged, or placed in a config value. An
+   existing token file is kept untouched.
+3. Loads both written configs through the daemon's own parsers, so
+   a setup that would not run fails here, not at first poll.
+4. Registers the daemon as a per-user service and starts it:
+   - **macOS** — a launchd agent at
+     `~/Library/LaunchAgents/net.codecube.klkbridge.plist`
+     (RunAtLoad + KeepAlive, logs to `~/.klk/daemon.log` /
+     `daemon.err.log`), loaded with `launchctl bootstrap` after a
+     `bootout` of any previous load, so re-runs are clean.
+   - **Linux** — a systemd user unit at
+     `~/.config/systemd/user/klkbridge.service` (`Restart=always`),
+     `systemctl --user daemon-reload` and `enable --now`. If
+     loginctl linger is off, setup says so in its output: the
+     daemon then stops at the last logout until an administrator
+     enables linger. Setup never uses sudo.
+   - **Windows** — a Task Scheduler logon task ("KLK Bridge
+     Client") under the owner's account, no admin rights: generated
+     task XML registered with `schtasks /create /xml`, hidden in
+     the Task Scheduler UI, restarting on failure. One divergence
+     the platform forces: the daemon is a console process, and a
+     logon task in the owner's session shows its console window;
+     its output is on the console rather than in `daemon.log`.
+5. Verifies the daemon is actually up (the launchd job's state,
+   the systemd unit's active state, or the scheduled task plus the
+   daemon process on Windows) and reports in plain language. If it
+   is not up, setup fails loudly with what was checked and where
+   the daemon logs are.
+
+**Re-running setup is the repair path**, including after
+`dotnet tool update --global Chimpiler`. The merge rule is one rule
+for both config files: values already in the owner's file win; the
+template only fills in keys that are missing — so an edited
+allowlist, `approved_programs`, timeouts, and poll interval all
+survive a re-run. Two structural pointers in `bridge.json`
+(`mac_token_file`, `wrapper_config`) always point at the files in
+the config directory, and `api_endpoint` is replaced only when
+setup is given an endpoint explicitly. A config file that does not
+parse is backed up to `<name>.bak` and replaced with a fresh
+template, never silently destroyed.
+
+**Removal** is `chimpiler klk setup --remove`: it stops and
+unregisters the service and deletes the generated service
+artifact. The configs are kept; adding `--purge-configs` deletes
+the config directory too, after a confirmation prompt (skippable
+with `--yes`).
 
 ## `chimpiler ops` — the ops runner (fixed menu)
 
@@ -180,5 +258,7 @@ The HTTPS API transport and the file-spool/in-memory transports work
 and are tested. The NATS transport class remains in the code as a
 stub that raises: the NATS design was superseded by Joel's
 2026-11-29 simple-HTTPS-API direction, and the stub is retained only
-as a historical placeholder. Installing this on a Mac is a separate,
-owner-approved step.
+as a historical placeholder. On-machine installation is
+`chimpiler klk setup` (see Setup above), an owner-run command;
+agents working through the bridge follow
+`docs/cli/klk-agent-guide.md`.
