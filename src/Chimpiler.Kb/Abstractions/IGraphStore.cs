@@ -16,6 +16,12 @@ public interface IGraphStore
     /// </summary>
     Task StampNodeAssertionAsync(long nodeId, DateTimeOffset assertedUtc, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Re-stamps only LastVerifiedUtc on an assertion node, leaving AssertedUtc untouched.
+    /// Returns false when the node carries no assertion stamp (it is not an assertion).
+    /// </summary>
+    Task<bool> VerifyNodeAssertionAsync(long nodeId, DateTimeOffset verifiedUtc, CancellationToken cancellationToken = default);
+
     Task AddEdgeAsync(long sourceNodeId, long targetNodeId, string kind, double weight = 1.0, CancellationToken cancellationToken = default);
 
     Task SetNodeMetadataAsync(long nodeId, string key, string value, CancellationToken cancellationToken = default);

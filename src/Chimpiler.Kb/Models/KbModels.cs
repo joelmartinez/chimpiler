@@ -52,6 +52,8 @@ public static class EdgeKinds
     public const string Object = "object";
     public const string AgentAsserted = "agent-asserted";
     public const string Evidence = "evidence";
+    /// <summary>From a replacement assertion to the assertion it replaces.</summary>
+    public const string Supersedes = "supersedes";
 }
 
 /// <summary>

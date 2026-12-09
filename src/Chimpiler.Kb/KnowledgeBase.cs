@@ -191,6 +191,131 @@ public sealed class KnowledgeBase : IKnowledgeBase
         await AddRelationshipEventAsync(subject.Id, target.Id, relationship with { Evidence = evidence.CanonicalEvidence }, evidence.Node.Id, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<KbAssertion>> GetDueForReviewAsync(DateTimeOffset cutoff, CancellationToken cancellationToken = default)
+    {
+        var assertions = new List<KbAssertion>();
+        foreach (var kind in new[] { NodeKinds.Entity, NodeKinds.Event })
+        {
+            foreach (var node in await _graphStore.GetNodesByKindAsync(kind, cancellationToken).ConfigureAwait(false))
+            {
+                if (node.AssertedUtc is null)
+                {
+                    continue;
+                }
+
+                var assertion = await BuildAssertionAsync(node, cancellationToken).ConfigureAwait(false);
+                if (assertion.SupersededByNodeId is not null)
+                {
+                    continue;
+                }
+
+                if (assertion.EffectiveVerifiedUtc is { } effective && effective < cutoff)
+                {
+                    assertions.Add(assertion);
+                }
+            }
+        }
+
+        return assertions
+            .OrderBy(assertion => assertion.EffectiveVerifiedUtc)
+            .ThenBy(assertion => assertion.NodeId)
+            .ToList();
+    }
+
+    public async Task VerifyAssertionAsync(long assertionNodeId, CancellationToken cancellationToken = default)
+    {
+        var verified = await _graphStore
+            .VerifyNodeAssertionAsync(assertionNodeId, DateTimeOffset.UtcNow, cancellationToken)
+            .ConfigureAwait(false);
+        if (!verified)
+        {
+            throw new InvalidOperationException($"Node {assertionNodeId} is not an assertion, so it cannot be verified.");
+        }
+    }
+
+    public async Task SupersedeAssertionAsync(long oldAssertionNodeId, long newAssertionNodeId, CancellationToken cancellationToken = default)
+    {
+        if (oldAssertionNodeId == newAssertionNodeId)
+        {
+            throw new ArgumentException("An assertion cannot supersede itself.", nameof(newAssertionNodeId));
+        }
+
+        var nodes = await _graphStore.GetNodesAsync(new[] { oldAssertionNodeId, newAssertionNodeId }, cancellationToken).ConfigureAwait(false);
+        foreach (var (nodeId, role) in new[] { (oldAssertionNodeId, "replaced"), (newAssertionNodeId, "replacement") })
+        {
+            var node = nodes.FirstOrDefault(candidate => candidate.Id == nodeId);
+            if (node is null || node.AssertedUtc is null)
+            {
+                throw new InvalidOperationException($"Node {nodeId} is not an assertion, so it cannot take part in a supersede as the {role} assertion.");
+            }
+        }
+
+        // The edge reads in the direction of the claim it makes: the replacement supersedes the replaced.
+        await _graphStore.AddEdgeAsync(newAssertionNodeId, oldAssertionNodeId, EdgeKinds.Supersedes, 1.0, cancellationToken).ConfigureAwait(false);
+        await _graphStore.SetNodeMetadataAsync(oldAssertionNodeId, "superseded-by-node-id", newAssertionNodeId.ToString(), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Assembles the verifier-facing form of one assertion node: for an event node, the
+    /// subject, predicate, object, evidence, and provenance from its metadata, with the
+    /// source path resolved through its evidence chunk; for an entity node, the evidence
+    /// chunk that mentions it and that chunk's source path.
+    /// </summary>
+    private async Task<KbAssertion> BuildAssertionAsync(KbNode node, CancellationToken cancellationToken)
+    {
+        var metadata = await _graphStore.GetNodeMetadataAsync(node.Id, cancellationToken).ConfigureAwait(false);
+        var edges = await _graphStore.GetEdgesForNodesAsync(new[] { node.Id }, cancellationToken).ConfigureAwait(false);
+
+        string? evidence = null;
+        string? sourcePath = null;
+        KbEdge? evidenceEdge = null;
+        if (node.Kind == NodeKinds.Event)
+        {
+            evidence = metadata.GetValueOrDefault("event.evidence");
+            evidenceEdge = edges.FirstOrDefault(edge => edge.Kind == EdgeKinds.Evidence && edge.TargetNodeId == node.Id);
+        }
+        else if (node.Kind == NodeKinds.Entity)
+        {
+            evidenceEdge = edges.FirstOrDefault(edge => edge.Kind == EdgeKinds.Mentions && edge.TargetNodeId == node.Id);
+        }
+
+        if (evidenceEdge is not null)
+        {
+            var chunkNode = (await _graphStore.GetNodesAsync(new[] { evidenceEdge.SourceNodeId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
+            if (chunkNode?.ChunkId is { } chunkId)
+            {
+                var chunk = (await _vectorStore.GetChunksAsync(new[] { chunkId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
+                if (chunk is not null)
+                {
+                    sourcePath = chunk.SourcePath;
+                    evidence ??= chunk.Text;
+                }
+            }
+        }
+
+        long? supersededByNodeId = null;
+        if (metadata.TryGetValue("superseded-by-node-id", out var supersededBy) &&
+            long.TryParse(supersededBy, out var parsedSupersededBy))
+        {
+            supersededByNodeId = parsedSupersededBy;
+        }
+
+        return new KbAssertion(
+            node.Id,
+            node.Kind,
+            node.Key,
+            node.Kind == NodeKinds.Event ? metadata.GetValueOrDefault("event.subject") : null,
+            node.Kind == NodeKinds.Event ? metadata.GetValueOrDefault("event.predicate") : null,
+            node.Kind == NodeKinds.Event ? metadata.GetValueOrDefault("event.object") : null,
+            evidence,
+            sourcePath,
+            node.Kind == NodeKinds.Event ? metadata.GetValueOrDefault("event.provenance") : null,
+            node.AssertedUtc,
+            node.LastVerifiedUtc,
+            node.AssertedUtcIsBackfilled,
+            supersededByNodeId);
+    }
+
     public async Task<int> RebuildAsync(ChunkingOptions? options = null, CancellationToken cancellationToken = default)
     {
         var documents = await _vectorStore.ListDocumentsAsync(cancellationToken).ConfigureAwait(false);

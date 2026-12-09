@@ -45,6 +45,18 @@ public sealed class SqliteGraphStore : IGraphStore
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<bool> VerifyNodeAssertionAsync(long nodeId, DateTimeOffset verifiedUtc, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand("""
+            UPDATE Nodes
+            SET LastVerifiedUtc = $utc
+            WHERE Id = $node AND AssertedUtc IS NOT NULL;
+            """);
+        command.Parameters.AddWithValue("$node", nodeId);
+        command.Parameters.AddWithValue("$utc", verifiedUtc.ToString("O"));
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+    }
+
     public async Task AddEdgeAsync(long sourceNodeId, long targetNodeId, string kind, double weight = 1.0, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand("""
