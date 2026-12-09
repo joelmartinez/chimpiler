@@ -663,6 +663,84 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public async Task ListChangesSince_ReportsDocumentsAndAssertionsAddedAfterWatermark()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("feed.md", "Atlas controls the solar array.");
+        await kb.AddDocumentAsync(source);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", source);
+
+        // A watermark before everything reports the document and the assertion, oldest first.
+        var feed = await kb.ListChangesSinceAsync(DateTimeOffset.UtcNow.AddMinutes(-5));
+        var documentChange = Assert.Single(feed, change => change.Kind == KbChangeKinds.DocumentChanged);
+        Assert.Equal(Path.GetFullPath(source), documentChange.Document?.SourcePath);
+        Assert.Null(documentChange.Assertion);
+        var added = Assert.Single(feed, change => change.Kind == KbChangeKinds.AssertionAdded);
+        Assert.Equal("system:atlas", added.Assertion?.Key);
+        Assert.Equal("Atlas controls the solar array.", added.Assertion?.Evidence);
+        Assert.Null(added.Document);
+        Assert.True(feed[0].ChangedUtc <= feed[^1].ChangedUtc);
+
+        // A watermark at the newest change leaves nothing: the feed is incremental.
+        var latest = feed.Max(change => change.ChangedUtc);
+        Assert.Empty(await kb.ListChangesSinceAsync(latest));
+
+        // Updating the document after that watermark reports the document again, alone.
+        File.WriteAllText(source, "Atlas controls the solar array and the mirror field.");
+        await kb.UpdateDocumentAsync(source);
+        var afterUpdate = await kb.ListChangesSinceAsync(latest);
+        var updated = Assert.Single(afterUpdate);
+        Assert.Equal(KbChangeKinds.DocumentChanged, updated.Kind);
+        Assert.True(updated.ChangedUtc > latest);
+    }
+
+    [Fact]
+    public async Task ListChangesSince_ReportsVerificationAndSupersedeAtTheirOwnMoments()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var oldSource = WriteFile("old-feed.md", "Zephyr lanterns guide the harbor ferries at night.");
+        var newSource = WriteFile("new-feed.md", "Quill lanterns guide the harbor ferries at dusk.");
+        await kb.AddDocumentAsync(oldSource);
+        await kb.AddDocumentAsync(newSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
+
+        var graphStore = new SqliteGraphStore(database);
+        var oldNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:zephyr");
+        var newNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:quill");
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+
+        // Verify after a watermark taken once everything above exists: the verification
+        // is the only change after it, reported at its own moment rather than the
+        // assertion's, and the earlier registration is not re-reported.
+        var beforeVerify = DateTimeOffset.UtcNow;
+        await kb.VerifyAssertionAsync(oldNode.Id);
+        var afterVerify = await kb.ListChangesSinceAsync(beforeVerify);
+        var verified = Assert.Single(afterVerify);
+        Assert.Equal(KbChangeKinds.AssertionVerified, verified.Kind);
+        Assert.Equal(oldNode.Id, verified.Assertion?.NodeId);
+        Assert.True(verified.ChangedUtc >= beforeVerify);
+
+        // Superseding after a fresh watermark reports only the supersede, for the
+        // replaced assertion, linked to its replacement.
+        var beforeSupersede = DateTimeOffset.UtcNow;
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+        var afterSupersede = await kb.ListChangesSinceAsync(beforeSupersede);
+        var superseded = Assert.Single(afterSupersede);
+        Assert.Equal(KbChangeKinds.AssertionSuperseded, superseded.Kind);
+        Assert.Equal(oldNode.Id, superseded.Assertion?.NodeId);
+        Assert.Equal(newNode.Id, superseded.Assertion?.SupersededByNodeId);
+        Assert.True(superseded.ChangedUtc >= beforeSupersede);
+    }
+
+    [Fact]
     public async Task Search_ReportsFreshness_AndExcludesSupersededAssertionEvidenceByDefault()
     {
         using var database = CreateDatabase();

@@ -65,6 +65,15 @@ public interface IKnowledgeBase
     /// </summary>
     Task SupersedeAssertionAsync(long oldAssertionNodeId, long newAssertionNodeId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Returns the change feed since <paramref name="watermark"/>: every document added
+    /// or updated, and every assertion added, verified, or superseded, strictly after
+    /// that moment, oldest first. A consumer keeps the newest <see cref="KbChange.ChangedUtc"/>
+    /// it has processed as its next watermark and so syncs incrementally instead of
+    /// re-scanning the whole knowledge base.
+    /// </summary>
+    Task<IReadOnlyList<KbChange>> ListChangesSinceAsync(DateTimeOffset watermark, CancellationToken cancellationToken = default);
+
     /// <summary>Re-chunks and re-embeds every known document.</summary>
     Task<int> RebuildAsync(ChunkingOptions? options = null, CancellationToken cancellationToken = default);
 

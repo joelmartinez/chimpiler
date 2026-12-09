@@ -263,6 +263,80 @@ public sealed class KnowledgeBase : IKnowledgeBase
         // The edge reads in the direction of the claim it makes: the replacement supersedes the replaced.
         await _graphStore.AddEdgeAsync(newAssertionNodeId, oldAssertionNodeId, EdgeKinds.Supersedes, 1.0, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(oldAssertionNodeId, "superseded-by-node-id", newAssertionNodeId.ToString(), cancellationToken).ConfigureAwait(false);
+        // The change feed needs the moment of the supersede itself; neither assertion's
+        // own stamps carry it, so it is recorded here alongside the replacement link.
+        await _graphStore.SetNodeMetadataAsync(oldAssertionNodeId, "superseded-utc", DateTimeOffset.UtcNow.ToString("O"), cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<KbChange>> ListChangesSinceAsync(DateTimeOffset watermark, CancellationToken cancellationToken = default)
+    {
+        var changes = new List<KbChange>();
+
+        foreach (var document in await _vectorStore.ListDocumentsAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (document.UpdatedUtc > watermark)
+            {
+                changes.Add(new KbChange(KbChangeKinds.DocumentChanged, document.UpdatedUtc, Document: document));
+            }
+        }
+
+        // Replacement nodes are looked up once, up front: a superseded assertion whose
+        // supersede moment was never stamped (it predates the stamp) falls back to its
+        // replacement's assertion time, the closest recorded moment to the supersede.
+        var nodesByKind = new List<KbNode>();
+        foreach (var kind in new[] { NodeKinds.Entity, NodeKinds.Event })
+        {
+            nodesByKind.AddRange(await _graphStore.GetNodesByKindAsync(kind, cancellationToken).ConfigureAwait(false));
+        }
+
+        var nodesById = nodesByKind.ToDictionary(node => node.Id);
+        foreach (var node in nodesByKind)
+        {
+            if (node.AssertedUtc is not { } assertedUtc)
+            {
+                continue;
+            }
+
+            var assertion = await BuildAssertionAsync(node, cancellationToken).ConfigureAwait(false);
+            if (assertedUtc > watermark)
+            {
+                changes.Add(new KbChange(KbChangeKinds.AssertionAdded, assertedUtc, Assertion: assertion));
+            }
+
+            // At registration the last-verified stamp equals the asserted stamp, so a
+            // strictly later last-verified stamp is a verification that happened after
+            // the assertion was added, and it is reported at its own moment.
+            if (node.LastVerifiedUtc is { } verifiedUtc && verifiedUtc > assertedUtc && verifiedUtc > watermark)
+            {
+                changes.Add(new KbChange(KbChangeKinds.AssertionVerified, verifiedUtc, Assertion: assertion));
+            }
+
+            if (assertion.SupersededByNodeId is { } replacementId)
+            {
+                var metadata = await _graphStore.GetNodeMetadataAsync(node.Id, cancellationToken).ConfigureAwait(false);
+                DateTimeOffset? supersededUtc = null;
+                if (metadata.TryGetValue("superseded-utc", out var stamped) &&
+                    DateTimeOffset.TryParse(stamped, out var parsed))
+                {
+                    supersededUtc = parsed;
+                }
+                else if (nodesById.TryGetValue(replacementId, out var replacement))
+                {
+                    supersededUtc = replacement.AssertedUtc;
+                }
+
+                if (supersededUtc is { } superseded && superseded > watermark)
+                {
+                    changes.Add(new KbChange(KbChangeKinds.AssertionSuperseded, superseded, Assertion: assertion));
+                }
+            }
+        }
+
+        return changes
+            .OrderBy(change => change.ChangedUtc)
+            .ThenBy(change => change.Kind, StringComparer.Ordinal)
+            .ThenBy(change => change.Document?.Id ?? change.Assertion?.NodeId ?? 0)
+            .ToList();
     }
 
     /// <summary>
