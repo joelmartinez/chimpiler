@@ -21,10 +21,21 @@ public interface IKnowledgeBase
     /// <summary>Registers an agent-verified entity mention tied to evidence in an indexed source.</summary>
     Task RegisterEntityAsync(KbEntityMention entity, string evidence, string sourcePath, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<SearchResult>> SearchAsync(string query, int topK = 5, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Vector search. Each hit carries its document's update time and, when its chunk is
+    /// evidence for assertions, the oldest asserted and last-verified stamps among them.
+    /// Hits whose chunk carries only superseded assertions are excluded unless
+    /// <paramref name="includeSuperseded"/> is set, in which case they are flagged
+    /// through <see cref="SearchResult.IsSuperseded"/>.
+    /// </summary>
+    Task<IReadOnlyList<SearchResult>> SearchAsync(string query, int topK = 5, bool includeSuperseded = false, CancellationToken cancellationToken = default);
 
-    /// <summary>Vector search followed by bounded expansion through agent-authored evidence edges.</summary>
-    Task<IReadOnlyList<SearchResult>> GraphSearchAsync(string query, int topK = 5, int depth = 1, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Vector search followed by bounded expansion through agent-authored evidence edges.
+    /// The superseded-assertion exclusion applies to the vector seeds and to the
+    /// graph-expanded hits alike, unless <paramref name="includeSuperseded"/> is set.
+    /// </summary>
+    Task<IReadOnlyList<SearchResult>> GraphSearchAsync(string query, int topK = 5, int depth = 1, bool includeSuperseded = false, CancellationToken cancellationToken = default);
 
     /// <summary>Adds an agent-confirmed relationship between previously registered entity keys.</summary>
     Task AddEntityRelationshipAsync(KbEntityRelationship relationship, CancellationToken cancellationToken = default);

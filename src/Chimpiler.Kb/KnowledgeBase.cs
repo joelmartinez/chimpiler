@@ -126,15 +126,23 @@ public sealed class KnowledgeBase : IKnowledgeBase
         await _graphStore.AddEdgeAsync(sourceChunkNode.Node.Id, entityNodeId, EdgeKinds.Mentions, 1.0, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<SearchResult>> SearchAsync(string query, int topK = 5, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<SearchResult>> SearchAsync(string query, int topK = 5, bool includeSuperseded = false, CancellationToken cancellationToken = default)
     {
         var embeddings = await _embeddingProvider.EmbedQueriesAsync(new[] { query }, cancellationToken).ConfigureAwait(false);
-        return await _vectorStore.SearchAsync(embeddings[0], _embeddingProvider.Name, topK, cancellationToken).ConfigureAwait(false);
+        // Filtering happens after ranking, so an excluding search over-fetches and then
+        // trims back to topK; an including search needs no headroom.
+        var fetchK = includeSuperseded ? topK : Math.Max(topK * 4, topK + 10);
+        var ranked = await _vectorStore.SearchAsync(embeddings[0], _embeddingProvider.Name, fetchK, cancellationToken).ConfigureAwait(false);
+        var annotated = await AnnotateResultsAsync(ranked, cancellationToken).ConfigureAwait(false);
+        return annotated
+            .Where(result => includeSuperseded || !result.IsSuperseded)
+            .Take(topK)
+            .ToList();
     }
 
-    public async Task<IReadOnlyList<SearchResult>> GraphSearchAsync(string query, int topK = 5, int depth = 2, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<SearchResult>> GraphSearchAsync(string query, int topK = 5, int depth = 2, bool includeSuperseded = false, CancellationToken cancellationToken = default)
     {
-        var seeds = await SearchAsync(query, topK, cancellationToken).ConfigureAwait(false);
+        var seeds = await SearchAsync(query, topK, includeSuperseded, cancellationToken).ConfigureAwait(false);
         var seedChunkIds = seeds.Select(s => s.ChunkId).ToList();
         var seedNodes = await _graphStore.GetNodesForChunksAsync(seedChunkIds, cancellationToken).ConfigureAwait(false);
         var traversalSeedNodeIds = seedNodes.Select(node => node.Id).Distinct().ToList();
@@ -158,7 +166,9 @@ public sealed class KnowledgeBase : IKnowledgeBase
             .ToList();
 
         var trails = await DescribeTrailsAsync(traversals, cancellationToken).ConfigureAwait(false);
-        var neighbours = (await _vectorStore.GetChunksAsync(traversals.Select(traversal => traversal.ChunkId).ToList(), cancellationToken).ConfigureAwait(false))
+        var neighbourChunks = await _vectorStore.GetChunksAsync(traversals.Select(traversal => traversal.ChunkId).ToList(), cancellationToken).ConfigureAwait(false);
+        var neighbours = (await AnnotateResultsAsync(neighbourChunks, cancellationToken).ConfigureAwait(false))
+            .Where(result => includeSuperseded || !result.IsSuperseded)
             .Select(result => result with { GraphTrail = trails.GetValueOrDefault(result.ChunkId) })
             .GroupBy(result => result.DocumentId)
             .Select(group => group.OrderBy(result => result.ChunkId).First())
@@ -253,6 +263,100 @@ public sealed class KnowledgeBase : IKnowledgeBase
         // The edge reads in the direction of the claim it makes: the replacement supersedes the replaced.
         await _graphStore.AddEdgeAsync(newAssertionNodeId, oldAssertionNodeId, EdgeKinds.Supersedes, 1.0, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(oldAssertionNodeId, "superseded-by-node-id", newAssertionNodeId.ToString(), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Attaches freshness data to search hits. A hit's chunk carries the assertions it is
+    /// evidence for: entity nodes reached through the chunk node's mentions edges and
+    /// event nodes reached through its evidence edges. The hit reports the oldest asserted
+    /// and last-verified stamps among those assertions, and is superseded when it carries
+    /// at least one assertion and every one of them has been superseded. Hits whose chunk
+    /// carries no assertion keep null stamps and are never superseded.
+    /// </summary>
+    private async Task<IReadOnlyList<SearchResult>> AnnotateResultsAsync(IReadOnlyList<SearchResult> results, CancellationToken cancellationToken)
+    {
+        if (results.Count == 0)
+        {
+            return results;
+        }
+
+        var chunkNodes = (await _graphStore
+                .GetNodesForChunksAsync(results.Select(result => result.ChunkId).Distinct().ToList(), cancellationToken)
+                .ConfigureAwait(false))
+            .Where(node => node.Kind == NodeKinds.Chunk && node.ChunkId is not null)
+            .ToList();
+        if (chunkNodes.Count == 0)
+        {
+            return results;
+        }
+
+        var chunkNodeIds = chunkNodes.Select(node => node.Id).ToList();
+        var edges = await _graphStore.GetEdgesForNodesAsync(chunkNodeIds, cancellationToken).ConfigureAwait(false);
+        var assertionIdsByChunkNode = chunkNodes.ToDictionary(node => node.Id, _ => new List<long>());
+        foreach (var edge in edges)
+        {
+            if ((edge.Kind == EdgeKinds.Mentions || edge.Kind == EdgeKinds.Evidence) &&
+                assertionIdsByChunkNode.TryGetValue(edge.SourceNodeId, out var assertionIds) &&
+                !assertionIds.Contains(edge.TargetNodeId))
+            {
+                assertionIds.Add(edge.TargetNodeId);
+            }
+        }
+
+        var assertionNodeIds = assertionIdsByChunkNode.Values.SelectMany(ids => ids).Distinct().ToList();
+        if (assertionNodeIds.Count == 0)
+        {
+            return results;
+        }
+
+        var assertionNodes = (await _graphStore.GetNodesAsync(assertionNodeIds, cancellationToken).ConfigureAwait(false))
+            .Where(node => node.AssertedUtc is not null)
+            .ToDictionary(node => node.Id);
+        if (assertionNodes.Count == 0)
+        {
+            return results;
+        }
+
+        var supersededById = new Dictionary<long, bool>();
+        foreach (var assertionId in assertionNodes.Keys)
+        {
+            var metadata = await _graphStore.GetNodeMetadataAsync(assertionId, cancellationToken).ConfigureAwait(false);
+            supersededById[assertionId] = metadata.ContainsKey("superseded-by-node-id");
+        }
+
+        var chunkNodeByChunkId = chunkNodes.ToDictionary(node => node.ChunkId!.Value, node => node.Id);
+        var annotated = new List<SearchResult>(results.Count);
+        foreach (var result in results)
+        {
+            if (!chunkNodeByChunkId.TryGetValue(result.ChunkId, out var chunkNodeId) ||
+                !assertionIdsByChunkNode.TryGetValue(chunkNodeId, out var assertionIds))
+            {
+                annotated.Add(result);
+                continue;
+            }
+
+            var carried = assertionIds
+                .Select(id => assertionNodes.GetValueOrDefault(id))
+                .Where(node => node is not null)
+                .Select(node => node!)
+                .ToList();
+            if (carried.Count == 0)
+            {
+                annotated.Add(result);
+                continue;
+            }
+
+            var oldestAsserted = carried.OrderBy(node => node.AssertedUtc).First();
+            annotated.Add(result with
+            {
+                AssertedUtc = oldestAsserted.AssertedUtc,
+                LastVerifiedUtc = carried.Min(node => node.LastVerifiedUtc ?? node.AssertedUtc),
+                AssertedUtcIsBackfilled = oldestAsserted.AssertedUtcIsBackfilled,
+                IsSuperseded = carried.All(node => supersededById.GetValueOrDefault(node.Id))
+            });
+        }
+
+        return annotated;
     }
 
     /// <summary>

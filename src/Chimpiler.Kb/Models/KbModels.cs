@@ -103,6 +103,29 @@ public sealed record SearchResult
     public bool FromGraphExpansion { get; init; }
     /// <summary>Agent-authored entity and relationship path that reached a graph-expanded result.</summary>
     public string? GraphTrail { get; init; }
+    /// <summary>When the hit's source document was last indexed or updated. Always carried.</summary>
+    public DateTimeOffset? DocumentUpdatedUtc { get; init; }
+    /// <summary>
+    /// The oldest assertion time among the assertions this hit's chunk is evidence for
+    /// (entity mentions and relationship events recorded against the chunk), or null when
+    /// the chunk carries no assertion. The oldest stamp is reported so the stalest claim
+    /// a hit rests on is the one a reader sees.
+    /// </summary>
+    public DateTimeOffset? AssertedUtc { get; init; }
+    /// <summary>
+    /// The oldest last-verified time among the assertions this hit's chunk is evidence for
+    /// (falling back to each assertion's asserted time when it was never separately
+    /// verified), or null when the chunk carries no assertion.
+    /// </summary>
+    public DateTimeOffset? LastVerifiedUtc { get; init; }
+    /// <summary>True when the assertion supplying <see cref="AssertedUtc"/> carries a migration-backfilled estimate rather than a true assertion time.</summary>
+    public bool AssertedUtcIsBackfilled { get; init; }
+    /// <summary>
+    /// True when the chunk carries at least one assertion and every assertion it carries
+    /// has been superseded. Such hits are excluded from search by default; they appear
+    /// only when the caller opts in to including superseded assertions.
+    /// </summary>
+    public bool IsSuperseded { get; init; }
 }
 
 /// <summary>Options controlling how documents are split into chunks.</summary>

@@ -147,7 +147,7 @@ public sealed class SqliteVectorStore : IVectorStore
         var results = new List<SearchResult>();
 
         using var command = _database.CreateCommand("""
-            SELECT c.Id, c.DocumentId, d.SourcePath, c.Text, c.Heading, e.Vector, e.Norm, e.Dimension
+            SELECT c.Id, c.DocumentId, d.SourcePath, c.Text, c.Heading, d.UpdatedUtc, e.Vector, e.Norm, e.Dimension
             FROM Embeddings e
             JOIN Chunks c ON c.Id = e.ChunkId
             JOIN Documents d ON d.Id = c.DocumentId
@@ -159,9 +159,9 @@ public sealed class SqliteVectorStore : IVectorStore
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            var dimension = reader.GetInt32(7);
+            var dimension = reader.GetInt32(8);
             var vector = VectorCodec.Decode((byte[])reader["Vector"], dimension);
-            var score = VectorCodec.CosineSimilarity(queryEmbedding, queryNorm, vector, reader.GetDouble(6));
+            var score = VectorCodec.CosineSimilarity(queryEmbedding, queryNorm, vector, reader.GetDouble(7));
 
             results.Add(new SearchResult
             {
@@ -170,6 +170,7 @@ public sealed class SqliteVectorStore : IVectorStore
                 SourcePath = reader.GetString(2),
                 Text = reader.GetString(3),
                 Heading = reader.IsDBNull(4) ? null : reader.GetString(4),
+                DocumentUpdatedUtc = DateTimeOffset.Parse(reader.GetString(5)),
                 Score = score
             });
         }
@@ -189,7 +190,7 @@ public sealed class SqliteVectorStore : IVectorStore
 
         var parameterNames = chunkIds.Select((_, index) => $"$id{index}").ToArray();
         using var command = _database.CreateCommand($"""
-            SELECT c.Id, c.DocumentId, d.SourcePath, c.Text, c.Heading
+            SELECT c.Id, c.DocumentId, d.SourcePath, c.Text, c.Heading, d.UpdatedUtc
             FROM Chunks c
             JOIN Documents d ON d.Id = c.DocumentId
             WHERE c.Id IN ({string.Join(", ", parameterNames)});
@@ -212,6 +213,7 @@ public sealed class SqliteVectorStore : IVectorStore
                 SourcePath = reader.GetString(2),
                 Text = reader.GetString(3),
                 Heading = reader.IsDBNull(4) ? null : reader.GetString(4),
+                DocumentUpdatedUtc = DateTimeOffset.Parse(reader.GetString(5)),
                 Score = 0,
                 FromGraphExpansion = true
             });

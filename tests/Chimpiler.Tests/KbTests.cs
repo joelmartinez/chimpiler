@@ -663,6 +663,89 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public async Task Search_ReportsFreshness_AndExcludesSupersededAssertionEvidenceByDefault()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var oldSource = WriteFile("old.md", "Zephyr lanterns guide the harbor ferries at night.");
+        var newSource = WriteFile("new.md", "Quill lanterns guide the harbor ferries at dusk.");
+        var plainSource = WriteFile("plain.md", "Harbor ferries publish their sailing times each morning.");
+        await kb.AddDocumentAsync(oldSource);
+        await kb.AddDocumentAsync(newSource);
+        await kb.AddDocumentAsync(plainSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
+
+        var graphStore = new SqliteGraphStore(database);
+        var oldNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:zephyr");
+        var newNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:quill");
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        // The superseded mention's evidence chunk is excluded by default.
+        var defaultResults = await kb.SearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5);
+        Assert.DoesNotContain(defaultResults, result => result.SourcePath == Path.GetFullPath(oldSource));
+
+        // Opting in returns it, flagged superseded and carrying its stamps.
+        var included = await kb.SearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5, includeSuperseded: true);
+        var oldHit = Assert.Single(included, result => result.SourcePath == Path.GetFullPath(oldSource));
+        Assert.True(oldHit.IsSuperseded);
+        Assert.NotNull(oldHit.AssertedUtc);
+        Assert.NotNull(oldHit.LastVerifiedUtc);
+        Assert.False(oldHit.AssertedUtcIsBackfilled);
+        Assert.NotNull(oldHit.DocumentUpdatedUtc);
+
+        // A live assertion's evidence hit stays, carrying stamps and not flagged.
+        var live = await kb.SearchAsync("Quill lanterns guide the harbor ferries at dusk.", topK: 5);
+        var newHit = Assert.Single(live, result => result.SourcePath == Path.GetFullPath(newSource));
+        Assert.False(newHit.IsSuperseded);
+        Assert.NotNull(newHit.AssertedUtc);
+        Assert.NotNull(newHit.LastVerifiedUtc);
+        Assert.NotNull(newHit.DocumentUpdatedUtc);
+
+        // A chunk carrying no assertion keeps null stamps and is never excluded.
+        var plain = await kb.SearchAsync("Harbor ferries publish their sailing times each morning.", topK: 5);
+        var plainHit = Assert.Single(plain, result => result.SourcePath == Path.GetFullPath(plainSource));
+        Assert.False(plainHit.IsSuperseded);
+        Assert.Null(plainHit.AssertedUtc);
+        Assert.Null(plainHit.LastVerifiedUtc);
+        Assert.NotNull(plainHit.DocumentUpdatedUtc);
+    }
+
+    [Fact]
+    public async Task GraphSearch_ExcludesSupersededAssertionEvidenceByDefault()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var oldSource = WriteFile("old.md", "Zephyr lanterns guide the harbor ferries at night.");
+        var newSource = WriteFile("new.md", "Quill lanterns guide the harbor ferries at dusk.");
+        await kb.AddDocumentAsync(oldSource);
+        await kb.AddDocumentAsync(newSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
+
+        var graphStore = new SqliteGraphStore(database);
+        var oldNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:zephyr");
+        var newNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:quill");
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        var defaultResults = await kb.GraphSearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5, depth: 1);
+        Assert.DoesNotContain(defaultResults, result => result.SourcePath == Path.GetFullPath(oldSource));
+
+        var included = await kb.GraphSearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5, depth: 1, includeSuperseded: true);
+        var oldHit = Assert.Single(included, result => result.SourcePath == Path.GetFullPath(oldSource));
+        Assert.True(oldHit.IsSuperseded);
+        Assert.NotNull(oldHit.AssertedUtc);
+    }
+
+    [Fact]
     public async Task Migration_BackfillsAssertionTimestamps_FromOwningDocument_AndMarksBackfilled()
     {
         var databasePath = Path.Combine(_directory, "legacy.db");
