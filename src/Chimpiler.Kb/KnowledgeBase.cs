@@ -99,7 +99,10 @@ public sealed class KnowledgeBase : IKnowledgeBase
             entities.Add(new KbEntity(
                 node.Key,
                 metadata.GetValueOrDefault("entity.kind", "unknown"),
-                metadata.GetValueOrDefault("entity.surface", node.Key)));
+                metadata.GetValueOrDefault("entity.surface", node.Key),
+                node.AssertedUtc,
+                node.LastVerifiedUtc,
+                node.AssertedUtcIsBackfilled));
         }
 
         return entities.OrderBy(entity => entity.Key, StringComparer.Ordinal).ToList();
@@ -115,6 +118,9 @@ public sealed class KnowledgeBase : IKnowledgeBase
         var entityNodeId = await _graphStore
             .UpsertNodeAsync(NodeKinds.Entity, entity.Key, chunkId: null, documentId: null, cancellationToken)
             .ConfigureAwait(false);
+        // The knowledge base stamps assertions itself; caller-supplied stamps are ignored.
+        // LastVerifiedUtc starts equal to AssertedUtc (see SqliteGraphStore.StampNodeAssertionAsync).
+        await _graphStore.StampNodeAssertionAsync(entityNodeId, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(entityNodeId, "entity.kind", entity.Kind, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(entityNodeId, "entity.surface", entity.Surface, cancellationToken).ConfigureAwait(false);
         await _graphStore.AddEdgeAsync(sourceChunkNode.Node.Id, entityNodeId, EdgeKinds.Mentions, 1.0, cancellationToken).ConfigureAwait(false);
@@ -292,6 +298,8 @@ public sealed class KnowledgeBase : IKnowledgeBase
         var eventNodeId = await _graphStore
             .UpsertNodeAsync(NodeKinds.Event, eventKey, chunkId: null, documentId: null, cancellationToken)
             .ConfigureAwait(false);
+        // The event node is the stored form of the relationship assertion, so it carries the stamp.
+        await _graphStore.StampNodeAssertionAsync(eventNodeId, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.predicate", relationship.Predicate, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.evidence", relationship.Evidence, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.provenance", relationship.Provenance, cancellationToken).ConfigureAwait(false);

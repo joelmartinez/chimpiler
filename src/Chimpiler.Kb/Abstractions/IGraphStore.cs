@@ -7,6 +7,15 @@ public interface IGraphStore
 {
     Task<long> UpsertNodeAsync(string kind, string key, long? chunkId, long? documentId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Stamps an assertion node (entity or event) at registration time. The first stamp sets
+    /// AssertedUtc and LastVerifiedUtc to <paramref name="assertedUtc"/>; re-registering an
+    /// already asserted node keeps its original AssertedUtc and advances LastVerifiedUtc.
+    /// A node whose AssertedUtc was backfilled by a schema migration is treated as not yet
+    /// truly asserted: stamping replaces the estimate and clears the backfill marker.
+    /// </summary>
+    Task StampNodeAssertionAsync(long nodeId, DateTimeOffset assertedUtc, CancellationToken cancellationToken = default);
+
     Task AddEdgeAsync(long sourceNodeId, long targetNodeId, string kind, double weight = 1.0, CancellationToken cancellationToken = default);
 
     Task SetNodeMetadataAsync(long nodeId, string key, string value, CancellationToken cancellationToken = default);

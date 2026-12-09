@@ -67,6 +67,40 @@ public static class SqliteSchema
                 Key   TEXT PRIMARY KEY,
                 Value TEXT NOT NULL
             );
+            """),
+        // Assertion freshness: entity and event nodes gain AssertedUtc / LastVerifiedUtc.
+        // Rows that already exist have no true assertion time, so the backfill below estimates
+        // AssertedUtc from the owning document's UpdatedUtc where one can be reached through
+        // the node's mentions/evidence edge to a chunk node, and otherwise uses the time this
+        // migration runs. Every backfilled row is marked AssertedUtcIsBackfilled = 1 so an
+        // estimate is never mistaken for a true assertion time; the marker clears when the
+        // assertion is genuinely registered again. LastVerifiedUtc starts equal to AssertedUtc.
+        ("0002_assertion_timestamps", """
+            ALTER TABLE Nodes ADD COLUMN AssertedUtc TEXT NULL;
+            ALTER TABLE Nodes ADD COLUMN LastVerifiedUtc TEXT NULL;
+            ALTER TABLE Nodes ADD COLUMN AssertedUtcIsBackfilled INTEGER NOT NULL DEFAULT 0;
+
+            UPDATE Nodes
+            SET AssertedUtc = COALESCE(
+                    (SELECT doc.UpdatedUtc
+                     FROM Edges edge
+                     JOIN Nodes source ON source.Id = edge.SourceNodeId
+                     JOIN Documents doc ON doc.Id = source.DocumentId
+                     WHERE edge.TargetNodeId = Nodes.Id
+                       AND edge.Kind IN ('mentions', 'evidence')
+                     LIMIT 1),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                LastVerifiedUtc = COALESCE(
+                    (SELECT doc.UpdatedUtc
+                     FROM Edges edge
+                     JOIN Nodes source ON source.Id = edge.SourceNodeId
+                     JOIN Documents doc ON doc.Id = source.DocumentId
+                     WHERE edge.TargetNodeId = Nodes.Id
+                       AND edge.Kind IN ('mentions', 'evidence')
+                     LIMIT 1),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                AssertedUtcIsBackfilled = 1
+            WHERE Kind IN ('entity', 'event');
             """)
     };
 

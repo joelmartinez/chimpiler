@@ -54,11 +54,33 @@ public static class EdgeKinds
     public const string Evidence = "evidence";
 }
 
-/// <summary>A node in the knowledge graph.</summary>
-public sealed record KbNode(long Id, string Kind, string Key, long? ChunkId, long? DocumentId);
+/// <summary>
+/// A node in the knowledge graph. Entity and event nodes carry freshness stamps:
+/// <see cref="AssertedUtc"/> is when the knowledge base registered the assertion, and
+/// <see cref="LastVerifiedUtc"/> is when it was last checked against its evidence (equal to
+/// <see cref="AssertedUtc"/> at registration). Both are null on nodes that are not assertions.
+/// <see cref="AssertedUtcIsBackfilled"/> is true when <see cref="AssertedUtc"/> was estimated
+/// by a schema migration for a row that predates assertion timestamps; a backfilled value is
+/// never a true assertion time.
+/// </summary>
+public sealed record KbNode(
+    long Id,
+    string Kind,
+    string Key,
+    long? ChunkId,
+    long? DocumentId,
+    DateTimeOffset? AssertedUtc = null,
+    DateTimeOffset? LastVerifiedUtc = null,
+    bool AssertedUtcIsBackfilled = false);
 
 /// <summary>An extracted entity available for graph traversal or agent enrichment.</summary>
-public sealed record KbEntity(string Key, string Kind, string Surface);
+public sealed record KbEntity(
+    string Key,
+    string Kind,
+    string Surface,
+    DateTimeOffset? AssertedUtc = null,
+    DateTimeOffset? LastVerifiedUtc = null,
+    bool AssertedUtcIsBackfilled = false);
 
 /// <summary>An edge in the knowledge graph.</summary>
 public sealed record KbEdge(long Id, long SourceNodeId, long TargetNodeId, string Kind, double Weight);

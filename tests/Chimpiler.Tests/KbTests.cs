@@ -455,4 +455,135 @@ public class KbTests : IDisposable
         Assert.Contains(entities, entity => entity.Key == "organization:electronic arts");
         Assert.Contains(graph, result => result.SourcePath == Path.GetFullPath(record) && result.Text.Contains("NorthstarReceipt", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task RegisterEntity_StampsAssertedUtcAutomatically_IgnoringCallerSuppliedValue()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("source.md", "Atlas controls the solar array.");
+        await kb.AddDocumentAsync(source);
+
+        var before = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var callerSupplied = new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await kb.RegisterEntityAsync(
+            new KbEntityMention("system", "Atlas", "system:atlas", callerSupplied, callerSupplied),
+            "Atlas controls the solar array.",
+            source);
+
+        var entity = Assert.Single(await kb.ListEntitiesAsync());
+        Assert.NotNull(entity.AssertedUtc);
+        Assert.True(entity.AssertedUtc > before);
+        Assert.NotEqual(callerSupplied, entity.AssertedUtc);
+        Assert.Equal(entity.AssertedUtc, entity.LastVerifiedUtc);
+        Assert.False(entity.AssertedUtcIsBackfilled);
+
+        var node = await new SqliteGraphStore(database).GetNodeAsync(NodeKinds.Entity, "system:atlas");
+        Assert.NotNull(node);
+        Assert.Equal(entity.AssertedUtc, node.AssertedUtc);
+        Assert.Equal(entity.LastVerifiedUtc, node.LastVerifiedUtc);
+    }
+
+    [Fact]
+    public async Task AddEntityRelationship_StampsEventNodeAutomatically()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+
+        var before = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas",
+            "uses",
+            "system:heliostat",
+            "Atlas controls the solar array.",
+            primary,
+            AssertedUtc: new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+
+        var eventNode = Assert.Single(await new SqliteGraphStore(database).GetNodesByKindAsync(NodeKinds.Event));
+        Assert.NotNull(eventNode.AssertedUtc);
+        Assert.True(eventNode.AssertedUtc > before);
+        Assert.Equal(eventNode.AssertedUtc, eventNode.LastVerifiedUtc);
+        Assert.False(eventNode.AssertedUtcIsBackfilled);
+    }
+
+    [Fact]
+    public async Task Migration_BackfillsAssertionTimestamps_FromOwningDocument_AndMarksBackfilled()
+    {
+        var databasePath = Path.Combine(_directory, "legacy.db");
+        using var database = new KbDatabase(databasePath);
+
+        // Bring the database to the pre-freshness schema only: migration 0001 plus its history row.
+        using (var create = database.CreateCommand("""
+            CREATE TABLE IF NOT EXISTS MigrationHistory (Id TEXT PRIMARY KEY, AppliedUtc TEXT NOT NULL);
+            """))
+        {
+            create.ExecuteNonQuery();
+        }
+
+        using (var first = database.CreateCommand(SqliteSchema.Migrations[0].Sql))
+        {
+            first.ExecuteNonQuery();
+        }
+
+        using (var record = database.CreateCommand("INSERT INTO MigrationHistory (Id, AppliedUtc) VALUES ($id, $utc);"))
+        {
+            record.Parameters.AddWithValue("$id", SqliteSchema.Migrations[0].Id);
+            record.Parameters.AddWithValue("$utc", DateTimeOffset.UtcNow.ToString("O"));
+            record.ExecuteNonQuery();
+        }
+
+        var documentUpdated = new DateTimeOffset(2024, 3, 4, 5, 6, 7, TimeSpan.Zero);
+        using (var insertDoc = database.CreateCommand(
+            "INSERT INTO Documents (Id, SourcePath, Title, ContentHash, ContentType, UpdatedUtc) VALUES (1, 'doc.md', 'doc', 'hash', 'text/markdown', $utc);"))
+        {
+            insertDoc.Parameters.AddWithValue("$utc", documentUpdated.ToString("O"));
+            insertDoc.ExecuteNonQuery();
+        }
+
+        using (var insertNodes = database.CreateCommand("""
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (1, 'chunk', 'doc.md#0', NULL, 1);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (2, 'entity', 'system:atlas', NULL, NULL);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (3, 'event', 'event:orphan', NULL, NULL);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (4, 'document', 'doc.md', NULL, 1);
+            INSERT INTO Edges (SourceNodeId, TargetNodeId, Kind, Weight) VALUES (1, 2, 'mentions', 1.0);
+            """))
+        {
+            insertNodes.ExecuteNonQuery();
+        }
+
+        SqliteSchema.Apply(database.Connection);
+
+        var graphStore = new SqliteGraphStore(database);
+
+        var entity = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:atlas");
+        Assert.NotNull(entity);
+        Assert.Equal(documentUpdated, entity.AssertedUtc);
+        Assert.Equal(entity.AssertedUtc, entity.LastVerifiedUtc);
+        Assert.True(entity.AssertedUtcIsBackfilled);
+
+        // No owning document can be reached, so the migration time is the estimate; still marked.
+        var orphanEvent = await graphStore.GetNodeAsync(NodeKinds.Event, "event:orphan");
+        Assert.NotNull(orphanEvent);
+        Assert.NotNull(orphanEvent.AssertedUtc);
+        Assert.True(orphanEvent.AssertedUtc > documentUpdated);
+        Assert.Equal(orphanEvent.AssertedUtc, orphanEvent.LastVerifiedUtc);
+        Assert.True(orphanEvent.AssertedUtcIsBackfilled);
+
+        // Non-assertion nodes are not stamped or marked.
+        var documentNode = await graphStore.GetNodeAsync(NodeKinds.Document, "doc.md");
+        Assert.NotNull(documentNode);
+        Assert.Null(documentNode.AssertedUtc);
+        Assert.Null(documentNode.LastVerifiedUtc);
+        Assert.False(documentNode.AssertedUtcIsBackfilled);
+    }
 }
