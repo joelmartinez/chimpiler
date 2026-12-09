@@ -741,6 +741,97 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public async Task ListConflicts_ReportsSameSubjectAndPredicateWithDifferentObjects()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("conflict-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("conflict-related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("conflict-mirror.md", "Mirror arrays track the sun across the sky.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AddDocumentAsync(mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+
+        // No relationships yet: no conflicts.
+        Assert.Empty(await kb.ListConflictsAsync());
+
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        // A single claim cannot conflict with itself.
+        Assert.Empty(await kb.ListConflictsAsync());
+
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        // A different predicate on the same subject is a different claim, not a conflict.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "orbits", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+
+        var conflict = Assert.Single(await kb.ListConflictsAsync());
+        Assert.Equal("system:atlas", conflict.SubjectKey);
+        Assert.Equal("uses", conflict.Predicate);
+        Assert.Equal(
+            new[] { "system:heliostat", "system:mirror" },
+            new[] { conflict.First.ObjectKey, conflict.Second.ObjectKey }.OrderBy(key => key).ToArray());
+        // Both sides carry their evidence, so a verifier can settle the pair in place.
+        Assert.Equal("Atlas controls the solar array.", conflict.First.Evidence);
+        Assert.Equal("unit-test", conflict.First.Provenance);
+    }
+
+    [Fact]
+    public async Task ListConflicts_SupersededAssertionDropsOut_AndBothStayStored()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("conflict2-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("conflict2-related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("conflict2-mirror.md", "Mirror arrays track the sun across the sky.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AddDocumentAsync(mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        Assert.Single(await kb.ListConflictsAsync());
+
+        var graphStore = new SqliteGraphStore(database);
+        var events = await graphStore.GetNodesByKindAsync(NodeKinds.Event);
+        Assert.Equal(2, events.Count);
+        KbNode? oldNode = null;
+        KbNode? newNode = null;
+        foreach (var candidate in events)
+        {
+            var metadata = await graphStore.GetNodeMetadataAsync(candidate.Id);
+            if (metadata.GetValueOrDefault("event.object") == "system:heliostat")
+            {
+                oldNode = candidate;
+            }
+            else if (metadata.GetValueOrDefault("event.object") == "system:mirror")
+            {
+                newNode = candidate;
+            }
+        }
+
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        // The superseded claim is history: the conflict is settled, and nothing was deleted.
+        Assert.Empty(await kb.ListConflictsAsync());
+        Assert.Equal(2, (await graphStore.GetNodesByKindAsync(NodeKinds.Event)).Count);
+    }
+
+    [Fact]
     public async Task Search_ReportsFreshness_AndExcludesSupersededAssertionEvidenceByDefault()
     {
         using var database = CreateDatabase();

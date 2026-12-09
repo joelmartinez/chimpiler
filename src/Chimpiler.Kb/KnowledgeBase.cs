@@ -339,6 +339,48 @@ public sealed class KnowledgeBase : IKnowledgeBase
             .ToList();
     }
 
+    public async Task<IReadOnlyList<KbConflict>> ListConflictsAsync(CancellationToken cancellationToken = default)
+    {
+        var live = new List<KbAssertion>();
+        foreach (var node in await _graphStore.GetNodesByKindAsync(NodeKinds.Event, cancellationToken).ConfigureAwait(false))
+        {
+            if (node.AssertedUtc is null)
+            {
+                continue;
+            }
+
+            var assertion = await BuildAssertionAsync(node, cancellationToken).ConfigureAwait(false);
+            if (assertion.SupersededByNodeId is not null ||
+                assertion.SubjectKey is null || assertion.Predicate is null || assertion.ObjectKey is null)
+            {
+                continue;
+            }
+
+            live.Add(assertion);
+        }
+
+        var conflicts = new List<KbConflict>();
+        foreach (var group in live.GroupBy(assertion => (assertion.SubjectKey, assertion.Predicate)))
+        {
+            var ordered = group.OrderBy(assertion => assertion.NodeId).ToList();
+            for (var i = 0; i < ordered.Count; i++)
+            {
+                for (var j = i + 1; j < ordered.Count; j++)
+                {
+                    if (!string.Equals(ordered[i].ObjectKey, ordered[j].ObjectKey, StringComparison.Ordinal))
+                    {
+                        conflicts.Add(new KbConflict(ordered[i], ordered[j]));
+                    }
+                }
+            }
+        }
+
+        return conflicts
+            .OrderBy(conflict => conflict.First.NodeId)
+            .ThenBy(conflict => conflict.Second.NodeId)
+            .ToList();
+    }
+
     /// <summary>
     /// Attaches freshness data to search hits. A hit's chunk carries the assertions it is
     /// evidence for: entity nodes reached through the chunk node's mentions edges and

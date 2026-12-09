@@ -74,6 +74,14 @@ public interface IKnowledgeBase
     /// </summary>
     Task<IReadOnlyList<KbChange>> ListChangesSinceAsync(DateTimeOffset watermark, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Returns every pair of live relationship assertions that conflict: same subject
+    /// and predicate, different objects. Superseded assertions are history, not live
+    /// claims, so they never take part. Both assertions in a pair stay stored; the
+    /// conflict is data for a verifier to settle, not an error.
+    /// </summary>
+    Task<IReadOnlyList<KbConflict>> ListConflictsAsync(CancellationToken cancellationToken = default);
+
     /// <summary>Re-chunks and re-embeds every known document.</summary>
     Task<int> RebuildAsync(ChunkingOptions? options = null, CancellationToken cancellationToken = default);
 
