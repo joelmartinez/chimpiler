@@ -156,7 +156,7 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{document.SourcePath}  [{document.ContentType}]  updated {document.UpdatedUtc:u}");
                 }
-            });
+            }, readOnly: true);
         }, dbOption, modelOption);
 
         return command;
@@ -223,7 +223,7 @@ internal static class KbCommandFactory
 
                     Console.WriteLine();
                 }
-            });
+            }, readOnly: true);
         });
 
         return command;
@@ -397,7 +397,7 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{entity.Key}  [{entity.Kind}]  {entity.Surface}");
                 }
-            });
+            }, readOnly: true);
         }, dbOption, modelOption);
         return command;
     }
@@ -598,7 +598,8 @@ internal static class KbCommandFactory
         string databasePath,
         string? modelId,
         Func<IKnowledgeBase, Task> action,
-        bool allowEmbeddingMismatch = false)
+        bool allowEmbeddingMismatch = false,
+        bool readOnly = false)
     {
         try
         {
@@ -606,7 +607,8 @@ internal static class KbCommandFactory
             {
                 DatabasePath = databasePath,
                 ModelId = modelId,
-                AllowEmbeddingMismatch = allowEmbeddingMismatch
+                AllowEmbeddingMismatch = allowEmbeddingMismatch,
+                ReadOnly = readOnly
             };
 
             await using var provider = KnowledgeBaseFactory.Build(options);

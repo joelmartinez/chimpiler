@@ -64,8 +64,15 @@ public sealed class KnowledgeBase : IKnowledgeBase
             return;
         }
 
-        await _vectorStore.SetSettingAsync("embedding.provider", _embeddingProvider.Name, cancellationToken).ConfigureAwait(false);
-        await _vectorStore.SetSettingAsync("embedding.dimension", _embeddingProvider.Dimension.ToString(), cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(storedProvider, _embeddingProvider.Name, StringComparison.Ordinal))
+        {
+            await _vectorStore.SetSettingAsync("embedding.provider", _embeddingProvider.Name, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!string.Equals(storedDimension, _embeddingProvider.Dimension.ToString(), StringComparison.Ordinal))
+        {
+            await _vectorStore.SetSettingAsync("embedding.dimension", _embeddingProvider.Dimension.ToString(), cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task<int> AddDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default)
@@ -550,7 +557,7 @@ public sealed class KnowledgeBase : IKnowledgeBase
             }
 
             var text = await File.ReadAllTextAsync(document.SourcePath, cancellationToken).ConfigureAwait(false);
-            total += await IndexAsync(document.SourcePath, text, options ?? ChunkingOptions.Default, cancellationToken).ConfigureAwait(false);
+            total += await IndexAsync(document.SourcePath, text, options ?? ChunkingOptions.Default, cancellationToken, force: true).ConfigureAwait(false);
         }
 
         await _vectorStore.SetSettingAsync("embedding.provider", _embeddingProvider.Name, cancellationToken).ConfigureAwait(false);
@@ -561,18 +568,38 @@ public sealed class KnowledgeBase : IKnowledgeBase
     public Task OptimizeAsync(CancellationToken cancellationToken = default) =>
         _vectorStore.OptimizeAsync(cancellationToken);
 
-    private async Task<int> IndexAsync(string fullPath, string text, ChunkingOptions options, CancellationToken cancellationToken)
+    private async Task<int> IndexAsync(
+        string fullPath,
+        string text,
+        ChunkingOptions options,
+        CancellationToken cancellationToken,
+        bool force = false)
     {
         var contentType = ContentTypes.FromPath(fullPath);
-        var documentId = await _vectorStore.UpsertDocumentAsync(
-            fullPath,
-            Path.GetFileName(fullPath),
-            ComputeHash(text),
-            contentType,
-            cancellationToken).ConfigureAwait(false);
+        var contentHash = ComputeHash(text);
 
-        await _vectorStore.ClearChunksAsync(documentId, cancellationToken).ConfigureAwait(false);
+        // Unchanged documents are skipped entirely. Corpus-wide adds run on
+        // a schedule against a shared database; re-embedding and rewriting
+        // every document each run is what held the write lock long enough
+        // for concurrent commands to collide.
+        if (!force)
+        {
+            var existing = await _vectorStore.GetDocumentAsync(fullPath, cancellationToken).ConfigureAwait(false);
+            if (existing is not null &&
+                string.Equals(existing.ContentHash, contentHash, StringComparison.Ordinal))
+            {
+                var existingChunks = await _vectorStore
+                    .GetChunksForDocumentAsync(existing.Id, cancellationToken)
+                    .ConfigureAwait(false);
+                if (existingChunks.Count > 0)
+                {
+                    return existingChunks.Count;
+                }
+            }
+        }
 
+        // Chunk and embed before touching the database, so the write
+        // transaction below is short and never spans model inference.
         var chunks = _chunkers.Chunk(contentType, text, options);
         if (chunks.Count == 0)
         {
@@ -582,6 +609,32 @@ public sealed class KnowledgeBase : IKnowledgeBase
         var embeddings = await _embeddingProvider
             .EmbedDocumentsAsync(chunks.Select(c => c.Text).ToList(), cancellationToken)
             .ConfigureAwait(false);
+
+        var chunkCount = 0;
+        await _vectorStore.ExecuteInTransactionAsync(async () =>
+        {
+            chunkCount = await WriteIndexedDocumentAsync(
+                fullPath, contentHash, contentType, chunks, embeddings, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+        return chunkCount;
+    }
+
+    private async Task<int> WriteIndexedDocumentAsync(
+        string fullPath,
+        string contentHash,
+        string contentType,
+        IReadOnlyList<TextChunk> chunks,
+        IReadOnlyList<float[]> embeddings,
+        CancellationToken cancellationToken)
+    {
+        var documentId = await _vectorStore.UpsertDocumentAsync(
+            fullPath,
+            Path.GetFileName(fullPath),
+            contentHash,
+            contentType,
+            cancellationToken).ConfigureAwait(false);
+
+        await _vectorStore.ClearChunksAsync(documentId, cancellationToken).ConfigureAwait(false);
 
         var documentNodeId = await _graphStore
             .UpsertNodeAsync(NodeKinds.Document, fullPath, chunkId: null, documentId, cancellationToken)
