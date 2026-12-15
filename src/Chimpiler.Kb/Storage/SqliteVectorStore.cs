@@ -17,6 +17,9 @@ public sealed class SqliteVectorStore : IVectorStore
         return Task.CompletedTask;
     }
 
+    public Task ExecuteInTransactionAsync(Func<Task> work, CancellationToken cancellationToken = default) =>
+        _database.ExecuteInTransactionAsync(work, cancellationToken);
+
     public async Task<long> UpsertDocumentAsync(string sourcePath, string title, string contentHash, string contentType, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand("""

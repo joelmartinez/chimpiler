@@ -103,12 +103,20 @@ internal static class KbCommandFactory
                     : new[] { path };
 
                 var totalChunks = 0;
+                var indexed = 0;
                 foreach (var file in files)
                 {
-                    totalChunks += await kb.AddDocumentAsync(file, chunking);
+                    var chunks = await kb.AddDocumentAsync(file, chunking);
+                    totalChunks += chunks;
+                    if (chunks > 0)
+                    {
+                        indexed++;
+                    }
                 }
 
-                Console.WriteLine($"Indexed {files.Length} document(s) into {totalChunks} chunk(s).");
+                Console.WriteLine(
+                    $"Indexed {indexed} document(s) into {totalChunks} chunk(s); " +
+                    $"{files.Length - indexed} unchanged document(s) skipped.");
             });
         });
 
@@ -153,7 +161,7 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{document.SourcePath}  [{document.ContentType}]  updated {document.UpdatedUtc:u}");
                 }
-            });
+            }, readOnly: true);
         }, dbOption, modelOption);
 
         return command;
@@ -213,7 +221,7 @@ internal static class KbCommandFactory
                     }
                     Console.WriteLine();
                 }
-            });
+            }, readOnly: true);
         });
 
         return command;
@@ -238,7 +246,7 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{entity.Key}  [{entity.Kind}]  {entity.Surface}");
                 }
-            });
+            }, readOnly: true);
         }, dbOption, modelOption);
         return command;
     }
@@ -434,7 +442,8 @@ internal static class KbCommandFactory
         string databasePath,
         string? modelId,
         Func<IKnowledgeBase, Task> action,
-        bool allowEmbeddingMismatch = false)
+        bool allowEmbeddingMismatch = false,
+        bool readOnly = false)
     {
         try
         {
@@ -442,7 +451,8 @@ internal static class KbCommandFactory
             {
                 DatabasePath = databasePath,
                 ModelId = modelId,
-                AllowEmbeddingMismatch = allowEmbeddingMismatch
+                AllowEmbeddingMismatch = allowEmbeddingMismatch,
+                ReadOnly = readOnly
             };
 
             await using var provider = KnowledgeBaseFactory.Build(options);

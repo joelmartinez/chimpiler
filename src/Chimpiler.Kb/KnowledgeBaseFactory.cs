@@ -15,6 +15,12 @@ public sealed record KnowledgeBaseOptions
 
     public string DatabasePath { get; init; } = DefaultDatabaseFile;
 
+    /// <summary>
+    /// Opens the database read-only. Searches should use this: they never
+    /// take a write lock and never block or fail behind an indexing writer.
+    /// </summary>
+    public bool ReadOnly { get; init; }
+
     /// <summary>Model id to use, or "default". When null, no ONNX model is loaded.</summary>
     public string? ModelId { get; init; }
 
@@ -34,7 +40,7 @@ public static class KnowledgeBaseFactory
     public static IServiceCollection AddKnowledgeBase(this IServiceCollection services, KnowledgeBaseOptions options)
     {
         services.AddSingleton(options);
-        services.AddSingleton(_ => new KbDatabase(options.DatabasePath));
+        services.AddSingleton(_ => new KbDatabase(options.DatabasePath, options.ReadOnly));
         services.AddSingleton<IVectorStore>(sp => new SqliteVectorStore(sp.GetRequiredService<KbDatabase>()));
         services.AddSingleton<IGraphStore>(sp => new SqliteGraphStore(sp.GetRequiredService<KbDatabase>()));
         services.AddSingleton<IEmbeddingModelCatalog>(_ => new HuggingFaceModelCatalog());
