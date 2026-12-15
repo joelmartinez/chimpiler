@@ -93,8 +93,8 @@ public sealed class KbConcurrencyTests : IDisposable
     public async Task ReadOnlyOpen_OnUninitializedDatabase_FailsWithGuidance()
     {
         await using var provider = BuildProvider(readOnly: true);
-        var kb = provider.GetRequiredService<IKnowledgeBase>();
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.InitializeAsync());
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await provider.GetRequiredService<IKnowledgeBase>().InitializeAsync());
         Assert.Contains("kb init", exception.Message, StringComparison.Ordinal);
     }
 
