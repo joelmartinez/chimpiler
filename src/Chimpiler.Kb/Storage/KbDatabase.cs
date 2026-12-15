@@ -22,6 +22,12 @@ public sealed class KbDatabase : IDisposable
     {
         DatabasePath = databasePath;
         ReadOnly = readOnly;
+        if (readOnly && !File.Exists(databasePath))
+        {
+            throw new InvalidOperationException(
+                $"Knowledge base at {databasePath} does not exist yet. " +
+                "Run a write command first, for example: chimpiler kb init");
+        }
         var directory = Path.GetDirectoryName(Path.GetFullPath(databasePath));
         if (!readOnly && !string.IsNullOrEmpty(directory))
         {

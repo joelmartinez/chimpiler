@@ -80,7 +80,9 @@ public sealed class KbConcurrencyTests : IDisposable
 
         foreach (var document in documents)
         {
-            Assert.Equal(0, await kb.AddDocumentAsync(document));
+            // Unchanged content is skipped without writes, and the return
+            // value still reports the document chunk count.
+            Assert.True(await kb.AddDocumentAsync(document) > 0);
         }
 
         await File.AppendAllTextAsync(documents[0], "\n\nChanged content.\n");

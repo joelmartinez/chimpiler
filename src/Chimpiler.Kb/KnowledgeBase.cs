@@ -242,7 +242,7 @@ public sealed class KnowledgeBase : IKnowledgeBase
                     .ConfigureAwait(false);
                 if (existingChunks.Count > 0)
                 {
-                    return 0;
+                    return existingChunks.Count;
                 }
             }
         }

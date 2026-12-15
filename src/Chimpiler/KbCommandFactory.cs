@@ -103,20 +103,12 @@ internal static class KbCommandFactory
                     : new[] { path };
 
                 var totalChunks = 0;
-                var indexed = 0;
                 foreach (var file in files)
                 {
-                    var chunks = await kb.AddDocumentAsync(file, chunking);
-                    totalChunks += chunks;
-                    if (chunks > 0)
-                    {
-                        indexed++;
-                    }
+                    totalChunks += await kb.AddDocumentAsync(file, chunking);
                 }
 
-                Console.WriteLine(
-                    $"Indexed {indexed} document(s) into {totalChunks} chunk(s); " +
-                    $"{files.Length - indexed} unchanged document(s) skipped.");
+                Console.WriteLine($"Indexed {files.Length} document(s) into {totalChunks} chunk(s).");
             });
         });
 
