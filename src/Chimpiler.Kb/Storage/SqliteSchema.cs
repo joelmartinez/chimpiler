@@ -67,16 +67,94 @@ public static class SqliteSchema
                 Key   TEXT PRIMARY KEY,
                 Value TEXT NOT NULL
             );
+            """),
+        // Assertion freshness: entity and event nodes gain AssertedUtc / LastVerifiedUtc.
+        // Rows that already exist have no true assertion time, so the backfill below estimates
+        // AssertedUtc from the owning document's UpdatedUtc where one can be reached through
+        // the node's mentions/evidence edge to a chunk node, and otherwise uses the time this
+        // migration runs. Every backfilled row is marked AssertedUtcIsBackfilled = 1 so an
+        // estimate is never mistaken for a true assertion time; the marker clears when the
+        // assertion is genuinely registered again. LastVerifiedUtc starts equal to AssertedUtc.
+        ("0002_assertion_timestamps", """
+            ALTER TABLE Nodes ADD COLUMN AssertedUtc TEXT NULL;
+            ALTER TABLE Nodes ADD COLUMN LastVerifiedUtc TEXT NULL;
+            ALTER TABLE Nodes ADD COLUMN AssertedUtcIsBackfilled INTEGER NOT NULL DEFAULT 0;
+
+            UPDATE Nodes
+            SET AssertedUtc = COALESCE(
+                    (SELECT doc.UpdatedUtc
+                     FROM Edges edge
+                     JOIN Nodes source ON source.Id = edge.SourceNodeId
+                     JOIN Documents doc ON doc.Id = source.DocumentId
+                     WHERE edge.TargetNodeId = Nodes.Id
+                       AND edge.Kind IN ('mentions', 'evidence')
+                     LIMIT 1),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                LastVerifiedUtc = COALESCE(
+                    (SELECT doc.UpdatedUtc
+                     FROM Edges edge
+                     JOIN Nodes source ON source.Id = edge.SourceNodeId
+                     JOIN Documents doc ON doc.Id = source.DocumentId
+                     WHERE edge.TargetNodeId = Nodes.Id
+                       AND edge.Kind IN ('mentions', 'evidence')
+                     LIMIT 1),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                AssertedUtcIsBackfilled = 1
+            WHERE Kind IN ('entity', 'event');
             """)
     };
 
-    /// <summary>Applies any migrations that have not yet been recorded in the database.</summary>
+    /// <summary>
+    /// Reads the applied migration ids, or null when the database has not
+    /// been initialized yet. Pure read: never takes a write lock.
+    /// </summary>
+    public static HashSet<string>? ReadApplied(SqliteConnection connection)
+    {
+        using (var exists = connection.CreateCommand())
+        {
+            exists.CommandText =
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'MigrationHistory';";
+            if (Convert.ToInt64(exists.ExecuteScalar()) == 0)
+            {
+                return null;
+            }
+        }
+
+        var applied = new HashSet<string>(StringComparer.Ordinal);
+        using var read = connection.CreateCommand();
+        read.CommandText = "SELECT Id FROM MigrationHistory;";
+        using var reader = read.ExecuteReader();
+        while (reader.Read())
+        {
+            applied.Add(reader.GetString(0));
+        }
+
+        return applied;
+    }
+
+    /// <summary>Verifies a read-only connection sees a current schema; throws with guidance otherwise.</summary>
+    public static void VerifyCurrent(SqliteConnection connection, string databasePath)
+    {
+        var applied = ReadApplied(connection);
+        if (applied is null || Migrations.Any(m => !applied.Contains(m.Id)))
+        {
+            throw new InvalidOperationException(
+                $"Knowledge base at {databasePath} is not initialized or needs migration. " +
+                "Run a write command first, for example: chimpiler kb init");
+        }
+    }
+
+    /// <summary>
+    /// Applies any migrations that have not yet been recorded in the database.
+    /// When the schema is already current this performs reads only, so merely
+    /// opening the database never contends for the write lock.
+    /// </summary>
     public static void Apply(SqliteConnection connection)
     {
-        using (var pragma = connection.CreateCommand())
+        var applied = ReadApplied(connection);
+        if (applied is not null && Migrations.All(m => applied.Contains(m.Id)))
         {
-            pragma.CommandText = "PRAGMA foreign_keys = ON;";
-            pragma.ExecuteNonQuery();
+            return;
         }
 
         using (var create = connection.CreateCommand())
@@ -90,16 +168,7 @@ public static class SqliteSchema
             create.ExecuteNonQuery();
         }
 
-        var applied = new HashSet<string>(StringComparer.Ordinal);
-        using (var read = connection.CreateCommand())
-        {
-            read.CommandText = "SELECT Id FROM MigrationHistory;";
-            using var reader = read.ExecuteReader();
-            while (reader.Read())
-            {
-                applied.Add(reader.GetString(0));
-            }
-        }
+        applied ??= new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var (id, sql) in Migrations)
         {

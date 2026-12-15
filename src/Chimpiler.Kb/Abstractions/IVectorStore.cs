@@ -8,6 +8,13 @@ public interface IVectorStore
     /// <summary>Creates or upgrades the underlying schema.</summary>
     Task InitializeAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Runs database writes as one transaction, waiting out lock contention
+    /// from other processes instead of failing. Work must be safe to re-run
+    /// after a rollback.
+    /// </summary>
+    Task ExecuteInTransactionAsync(Func<Task> work, CancellationToken cancellationToken = default);
+
     Task<long> UpsertDocumentAsync(string sourcePath, string title, string contentHash, string contentType, CancellationToken cancellationToken = default);
 
     Task<KbDocument?> GetDocumentAsync(string sourcePath, CancellationToken cancellationToken = default);

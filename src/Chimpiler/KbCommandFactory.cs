@@ -37,6 +37,9 @@ internal static class KbCommandFactory
         kbCommand.AddCommand(CreateRelate(dbOption, modelOption));
         kbCommand.AddCommand(CreateSearch(dbOption, modelOption, graph: false));
         kbCommand.AddCommand(CreateSearch(dbOption, modelOption, graph: true));
+        kbCommand.AddCommand(CreateStale(dbOption, modelOption));
+        kbCommand.AddCommand(CreateChanges(dbOption, modelOption));
+        kbCommand.AddCommand(CreateConflicts(dbOption, modelOption));
         kbCommand.AddCommand(CreateRebuild(dbOption, modelOption));
         kbCommand.AddCommand(CreateOptimize(dbOption, modelOption));
         kbCommand.AddCommand(CreateModels());
@@ -153,7 +156,7 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{document.SourcePath}  [{document.ContentType}]  updated {document.UpdatedUtc:u}");
                 }
-            });
+            }, readOnly: true);
         }, dbOption, modelOption);
 
         return command;
@@ -211,12 +214,168 @@ internal static class KbCommandFactory
                     {
                         Console.WriteLine($"  trail: {result.GraphTrail}");
                     }
+
+                    var freshness = FormatFreshness(result);
+                    if (freshness is not null)
+                    {
+                        Console.WriteLine($"  freshness: {freshness}");
+                    }
+
                     Console.WriteLine();
+                }
+            }, readOnly: true);
+        });
+
+        return command;
+    }
+
+    private static Command CreateStale(Option<string> dbOption, Option<string?> modelOption)
+    {
+        var command = new Command("stale", "List assertions due for review: last verified before the cutoff and not superseded");
+        var daysOption = new Option<int>(name: "--days", description: "Assertions not verified within this many days are due", getDefaultValue: () => 30);
+        var beforeOption = new Option<string?>(name: "--before", description: "Cutoff timestamp (ISO 8601); overrides --days", getDefaultValue: () => null);
+        command.AddOption(daysOption);
+        command.AddOption(beforeOption);
+
+        command.SetHandler(async (context) =>
+        {
+            var db = context.ParseResult.GetValueForOption(dbOption)!;
+            var model = context.ParseResult.GetValueForOption(modelOption);
+            var days = context.ParseResult.GetValueForOption(daysOption);
+            var before = context.ParseResult.GetValueForOption(beforeOption);
+
+            await RunAsync(db, model, async kb =>
+            {
+                await kb.InitializeAsync();
+                var cutoff = before is not null
+                    ? DateTimeOffset.Parse(before)
+                    : DateTimeOffset.UtcNow.AddDays(-days);
+                var due = await kb.GetDueForReviewAsync(cutoff);
+                if (due.Count == 0)
+                {
+                    Console.WriteLine($"No assertions due for review (cutoff {cutoff:u}).");
+                    return;
+                }
+
+                Console.WriteLine($"{due.Count} assertion(s) due for review (cutoff {cutoff:u}):");
+                foreach (var assertion in due)
+                {
+                    Console.WriteLine($"  node {assertion.NodeId}  {DescribeAssertion(assertion)}");
+                    Console.WriteLine($"    last verified {assertion.EffectiveVerifiedUtc:u}  asserted {assertion.AssertedUtc:u}{(assertion.AssertedUtcIsBackfilled ? " (backfilled)" : string.Empty)}");
+                    if (!string.IsNullOrWhiteSpace(assertion.SourcePath))
+                    {
+                        Console.WriteLine($"    source: {assertion.SourcePath}");
+                    }
                 }
             });
         });
 
         return command;
+    }
+
+    private static Command CreateChanges(Option<string> dbOption, Option<string?> modelOption)
+    {
+        var command = new Command("changes", "List documents and assertions changed since a watermark timestamp");
+        var sinceOption = new Option<string>(name: "--since", description: "Watermark timestamp (ISO 8601); changes strictly after it are listed") { IsRequired = true };
+        command.AddOption(sinceOption);
+
+        command.SetHandler(async (context) =>
+        {
+            var db = context.ParseResult.GetValueForOption(dbOption)!;
+            var model = context.ParseResult.GetValueForOption(modelOption);
+            var since = context.ParseResult.GetValueForOption(sinceOption)!;
+
+            await RunAsync(db, model, async kb =>
+            {
+                await kb.InitializeAsync();
+                var watermark = DateTimeOffset.Parse(since);
+                var changes = await kb.ListChangesSinceAsync(watermark);
+                if (changes.Count == 0)
+                {
+                    Console.WriteLine($"No changes since {watermark:u}.");
+                    return;
+                }
+
+                foreach (var change in changes)
+                {
+                    if (change.Document is { } document)
+                    {
+                        Console.WriteLine($"[{change.Kind}] {change.ChangedUtc:u}  document {document.SourcePath}");
+                    }
+                    else if (change.Assertion is { } assertion)
+                    {
+                        Console.WriteLine($"[{change.Kind}] {change.ChangedUtc:u}  node {assertion.NodeId}  {DescribeAssertion(assertion)}");
+                    }
+                }
+            });
+        });
+
+        return command;
+    }
+
+    private static Command CreateConflicts(Option<string> dbOption, Option<string?> modelOption)
+    {
+        var command = new Command("conflicts", "List live assertions that disagree: same subject and predicate, different objects");
+        command.SetHandler(async (string db, string? model) =>
+        {
+            await RunAsync(db, model, async kb =>
+            {
+                await kb.InitializeAsync();
+                var conflicts = await kb.ListConflictsAsync();
+                if (conflicts.Count == 0)
+                {
+                    Console.WriteLine("No conflicting assertions.");
+                    return;
+                }
+
+                foreach (var conflict in conflicts)
+                {
+                    Console.WriteLine($"{conflict.SubjectKey}  {conflict.Predicate}:");
+                    Console.WriteLine($"  node {conflict.First.NodeId}  -> {conflict.First.ObjectKey}  asserted {conflict.First.AssertedUtc:u}");
+                    Console.WriteLine($"  node {conflict.Second.NodeId}  -> {conflict.Second.ObjectKey}  asserted {conflict.Second.AssertedUtc:u}");
+                }
+            });
+        }, dbOption, modelOption);
+
+        return command;
+    }
+
+    private static string DescribeAssertion(KbAssertion assertion)
+    {
+        return assertion.SubjectKey is not null && assertion.Predicate is not null
+            ? $"{assertion.SubjectKey} {assertion.Predicate} {assertion.ObjectKey}"
+            : $"{assertion.Kind} {assertion.Key}";
+    }
+
+    private static string? FormatFreshness(SearchResult result)
+    {
+        if (result.AssertedUtc is null && result.DocumentUpdatedUtc is null)
+        {
+            return null;
+        }
+
+        var parts = new List<string>();
+        if (result.AssertedUtc is { } asserted)
+        {
+            parts.Add($"asserted {asserted:u}{(result.AssertedUtcIsBackfilled ? " (backfilled)" : string.Empty)}");
+        }
+
+        if (result.LastVerifiedUtc is { } verified)
+        {
+            parts.Add($"last verified {verified:u}");
+        }
+
+        if (result.IsSuperseded)
+        {
+            parts.Add("superseded");
+        }
+
+        if (result.DocumentUpdatedUtc is { } updated)
+        {
+            parts.Add($"document updated {updated:u}");
+        }
+
+        return string.Join(", ", parts);
     }
 
     private static Command CreateEntities(Option<string> dbOption, Option<string?> modelOption)
@@ -238,7 +397,7 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{entity.Key}  [{entity.Kind}]  {entity.Surface}");
                 }
-            });
+            }, readOnly: true);
         }, dbOption, modelOption);
         return command;
     }
@@ -423,6 +582,11 @@ internal static class KbCommandFactory
             - Use `chimpiler kb entities` to inspect registered keys. Add verified relationships with `chimpiler kb relate <subject-key> <predicate> <object-key> --source <path> --evidence "<quoted source>"`.
             - Do not add speculative or uncited facts. The graph is an agent-maintained evidence index, not an automatic truth extractor.
 
+            Freshness:
+            - Search results carry a `freshness:` line when the hit rests on assertions: when the oldest assertion behind the hit was asserted and last verified, and when its document was updated. A backfilled asserted time is an estimate from before assertion stamping existed, not a true assertion time.
+            - Hits resting only on superseded assertions are excluded by default; a hit shown with a superseded note was explicitly opted in.
+            - Use `chimpiler kb stale --days 30` to list assertions due for re-verification, `chimpiler kb changes --since <ISO timestamp>` to follow what changed since a watermark instead of re-scanning, and `chimpiler kb conflicts` to list live assertions that disagree on the same subject and predicate.
+
             Models:
             - `chimpiler kb models install default` installs the local embedding model.
             - Add `--model default` to `init`, `add`, `search`, and `graph-search` for semantic ONNX embeddings; omit it for the offline hash fallback.
@@ -434,7 +598,8 @@ internal static class KbCommandFactory
         string databasePath,
         string? modelId,
         Func<IKnowledgeBase, Task> action,
-        bool allowEmbeddingMismatch = false)
+        bool allowEmbeddingMismatch = false,
+        bool readOnly = false)
     {
         try
         {
@@ -442,7 +607,8 @@ internal static class KbCommandFactory
             {
                 DatabasePath = databasePath,
                 ModelId = modelId,
-                AllowEmbeddingMismatch = allowEmbeddingMismatch
+                AllowEmbeddingMismatch = allowEmbeddingMismatch,
+                ReadOnly = readOnly
             };
 
             await using var provider = KnowledgeBaseFactory.Build(options);

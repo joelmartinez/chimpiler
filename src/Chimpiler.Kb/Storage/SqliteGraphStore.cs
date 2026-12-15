@@ -28,6 +28,35 @@ public sealed class SqliteGraphStore : IGraphStore
         return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
     }
 
+    public async Task StampNodeAssertionAsync(long nodeId, DateTimeOffset assertedUtc, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand("""
+            UPDATE Nodes
+            SET AssertedUtc = CASE
+                    WHEN AssertedUtc IS NULL OR AssertedUtcIsBackfilled = 1 THEN $utc
+                    ELSE AssertedUtc
+                END,
+                LastVerifiedUtc = $utc,
+                AssertedUtcIsBackfilled = 0
+            WHERE Id = $node;
+            """);
+        command.Parameters.AddWithValue("$node", nodeId);
+        command.Parameters.AddWithValue("$utc", assertedUtc.ToString("O"));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> VerifyNodeAssertionAsync(long nodeId, DateTimeOffset verifiedUtc, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand("""
+            UPDATE Nodes
+            SET LastVerifiedUtc = $utc
+            WHERE Id = $node AND AssertedUtc IS NOT NULL;
+            """);
+        command.Parameters.AddWithValue("$node", nodeId);
+        command.Parameters.AddWithValue("$utc", verifiedUtc.ToString("O"));
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+    }
+
     public async Task AddEdgeAsync(long sourceNodeId, long targetNodeId, string kind, double weight = 1.0, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand("""
@@ -78,7 +107,7 @@ public sealed class SqliteGraphStore : IGraphStore
 
         var parameterNames = chunkIds.Select((_, index) => $"$id{index}").ToArray();
         using var command = _database.CreateCommand(
-            $"SELECT Id, Kind, Key, ChunkId, DocumentId FROM Nodes WHERE ChunkId IN ({string.Join(", ", parameterNames)});");
+            $"SELECT Id, Kind, Key, ChunkId, DocumentId, AssertedUtc, LastVerifiedUtc, AssertedUtcIsBackfilled FROM Nodes WHERE ChunkId IN ({string.Join(", ", parameterNames)});");
 
         var i = 0;
         foreach (var id in chunkIds)
@@ -90,12 +119,7 @@ public sealed class SqliteGraphStore : IGraphStore
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            nodes.Add(new KbNode(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetInt64(3),
-                reader.IsDBNull(4) ? null : reader.GetInt64(4)));
+            nodes.Add(ReadNode(reader));
         }
 
         return nodes;
@@ -110,7 +134,7 @@ public sealed class SqliteGraphStore : IGraphStore
 
         var parameterNames = nodeIds.Select((_, index) => $"$id{index}").ToArray();
         using var command = _database.CreateCommand(
-            $"SELECT Id, Kind, Key, ChunkId, DocumentId FROM Nodes WHERE Id IN ({string.Join(", ", parameterNames)});");
+            $"SELECT Id, Kind, Key, ChunkId, DocumentId, AssertedUtc, LastVerifiedUtc, AssertedUtcIsBackfilled FROM Nodes WHERE Id IN ({string.Join(", ", parameterNames)});");
         var index = 0;
         foreach (var id in nodeIds)
         {
@@ -121,9 +145,7 @@ public sealed class SqliteGraphStore : IGraphStore
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            nodes.Add(new KbNode(reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetInt64(3),
-                reader.IsDBNull(4) ? null : reader.GetInt64(4)));
+            nodes.Add(ReadNode(reader));
         }
 
         return nodes;
@@ -162,19 +184,14 @@ public sealed class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<KbNode>> GetNodesByKindAsync(string kind, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand(
-            "SELECT Id, Kind, Key, ChunkId, DocumentId FROM Nodes WHERE Kind = $kind;");
+            "SELECT Id, Kind, Key, ChunkId, DocumentId, AssertedUtc, LastVerifiedUtc, AssertedUtcIsBackfilled FROM Nodes WHERE Kind = $kind;");
         command.Parameters.AddWithValue("$kind", kind);
 
         var nodes = new List<KbNode>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            nodes.Add(new KbNode(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetInt64(3),
-                reader.IsDBNull(4) ? null : reader.GetInt64(4)));
+            nodes.Add(ReadNode(reader));
         }
 
         return nodes;
@@ -183,18 +200,13 @@ public sealed class SqliteGraphStore : IGraphStore
     public async Task<KbNode?> GetNodeAsync(string kind, string key, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand(
-            "SELECT Id, Kind, Key, ChunkId, DocumentId FROM Nodes WHERE Kind = $kind AND Key = $key;");
+            "SELECT Id, Kind, Key, ChunkId, DocumentId, AssertedUtc, LastVerifiedUtc, AssertedUtcIsBackfilled FROM Nodes WHERE Kind = $kind AND Key = $key;");
         command.Parameters.AddWithValue("$kind", kind);
         command.Parameters.AddWithValue("$key", key);
 
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? new KbNode(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetInt64(3),
-                reader.IsDBNull(4) ? null : reader.GetInt64(4))
+            ? ReadNode(reader)
             : null;
     }
 
@@ -241,6 +253,17 @@ public sealed class SqliteGraphStore : IGraphStore
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static KbNode ReadNode(Microsoft.Data.Sqlite.SqliteDataReader reader) =>
+        new(
+            reader.GetInt64(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetInt64(3),
+            reader.IsDBNull(4) ? null : reader.GetInt64(4),
+            reader.IsDBNull(5) ? null : DateTimeOffset.Parse(reader.GetString(5), System.Globalization.CultureInfo.InvariantCulture),
+            reader.IsDBNull(6) ? null : DateTimeOffset.Parse(reader.GetString(6), System.Globalization.CultureInfo.InvariantCulture),
+            !reader.IsDBNull(7) && reader.GetInt64(7) != 0);
 
     /// <summary>Loads the direct neighbours of the given nodes in both edge directions.</summary>
     private async Task<IReadOnlyList<(long NodeId, long FromNodeId)>> LoadNeighboursAsync(IReadOnlyCollection<long> nodeIds, IReadOnlyCollection<string> edgeKinds, CancellationToken cancellationToken)

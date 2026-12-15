@@ -455,4 +455,533 @@ public class KbTests : IDisposable
         Assert.Contains(entities, entity => entity.Key == "organization:electronic arts");
         Assert.Contains(graph, result => result.SourcePath == Path.GetFullPath(record) && result.Text.Contains("NorthstarReceipt", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task RegisterEntity_StampsAssertedUtcAutomatically_IgnoringCallerSuppliedValue()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("source.md", "Atlas controls the solar array.");
+        await kb.AddDocumentAsync(source);
+
+        var before = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var callerSupplied = new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await kb.RegisterEntityAsync(
+            new KbEntityMention("system", "Atlas", "system:atlas", callerSupplied, callerSupplied),
+            "Atlas controls the solar array.",
+            source);
+
+        var entity = Assert.Single(await kb.ListEntitiesAsync());
+        Assert.NotNull(entity.AssertedUtc);
+        Assert.True(entity.AssertedUtc > before);
+        Assert.NotEqual(callerSupplied, entity.AssertedUtc);
+        Assert.Equal(entity.AssertedUtc, entity.LastVerifiedUtc);
+        Assert.False(entity.AssertedUtcIsBackfilled);
+
+        var node = await new SqliteGraphStore(database).GetNodeAsync(NodeKinds.Entity, "system:atlas");
+        Assert.NotNull(node);
+        Assert.Equal(entity.AssertedUtc, node.AssertedUtc);
+        Assert.Equal(entity.LastVerifiedUtc, node.LastVerifiedUtc);
+    }
+
+    [Fact]
+    public async Task AddEntityRelationship_StampsEventNodeAutomatically()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+
+        var before = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas",
+            "uses",
+            "system:heliostat",
+            "Atlas controls the solar array.",
+            primary,
+            AssertedUtc: new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+
+        var eventNode = Assert.Single(await new SqliteGraphStore(database).GetNodesByKindAsync(NodeKinds.Event));
+        Assert.NotNull(eventNode.AssertedUtc);
+        Assert.True(eventNode.AssertedUtc > before);
+        Assert.Equal(eventNode.AssertedUtc, eventNode.LastVerifiedUtc);
+        Assert.False(eventNode.AssertedUtcIsBackfilled);
+    }
+
+    [Fact]
+    public async Task GetDueForReview_ReturnsOnlyAssertionsOlderThanCutoff_WithEvidenceAndProvenance()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas",
+            "uses",
+            "system:heliostat",
+            "Atlas controls the solar array.",
+            primary,
+            1.0,
+            "unit-test"));
+
+        // Everything was just asserted and verified, so nothing is due against a past cutoff.
+        Assert.Empty(await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddMinutes(-5)));
+
+        // Age the relationship's last verification by two days; the mentions stay fresh.
+        var graphStore = new SqliteGraphStore(database);
+        var eventNode = Assert.Single(await graphStore.GetNodesByKindAsync(NodeKinds.Event));
+        await graphStore.StampNodeAssertionAsync(eventNode.Id, DateTimeOffset.UtcNow.AddDays(-2));
+
+        var due = await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(-1));
+        var assertion = Assert.Single(due);
+        Assert.Equal(eventNode.Id, assertion.NodeId);
+        Assert.Equal("system:atlas", assertion.SubjectKey);
+        Assert.Equal("uses", assertion.Predicate);
+        Assert.Equal("system:heliostat", assertion.ObjectKey);
+        Assert.Equal("Atlas controls the solar array.", assertion.Evidence);
+        Assert.Equal("unit-test", assertion.Provenance);
+        Assert.Equal(Path.GetFullPath(primary), assertion.SourcePath);
+        Assert.NotNull(assertion.AssertedUtc);
+        Assert.True(assertion.EffectiveVerifiedUtc < DateTimeOffset.UtcNow.AddDays(-1));
+        Assert.True(assertion.EffectiveVerifiedUtc > DateTimeOffset.UtcNow.AddDays(-3));
+        Assert.Null(assertion.SupersededByNodeId);
+
+        // A future cutoff sweeps in the fresh mention too, carrying its evidence chunk.
+        var allDue = await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddHours(1));
+        var mention = Assert.Single(allDue, candidate => candidate.Kind == NodeKinds.Entity && candidate.Key == "system:atlas");
+        Assert.Contains("Atlas controls the solar array.", mention.Evidence);
+        Assert.Equal(Path.GetFullPath(primary), mention.SourcePath);
+        Assert.Null(mention.Provenance);
+        Assert.Null(mention.SubjectKey);
+    }
+
+    [Fact]
+    public async Task VerifyAssertion_RestampsLastVerified_LeavesAsserted_AndClearsDue()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("source.md", "Atlas controls the solar array.");
+        await kb.AddDocumentAsync(source);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", source);
+
+        var graphStore = new SqliteGraphStore(database);
+        var entityNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:atlas");
+        Assert.NotNull(entityNode);
+        var assertedUtc = entityNode.AssertedUtc;
+        await graphStore.StampNodeAssertionAsync(entityNode.Id, DateTimeOffset.UtcNow.AddDays(-2));
+        Assert.Single(await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(-1)));
+
+        await kb.VerifyAssertionAsync(entityNode.Id);
+
+        var verifiedNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:atlas");
+        Assert.NotNull(verifiedNode);
+        Assert.Equal(assertedUtc, verifiedNode.AssertedUtc);
+        Assert.True(verifiedNode.LastVerifiedUtc > DateTimeOffset.UtcNow.AddMinutes(-5));
+        Assert.Empty(await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(-1)));
+
+        // A node that is not an assertion cannot be verified.
+        var documentNode = await graphStore.GetNodeAsync(NodeKinds.Document, Path.GetFullPath(source));
+        Assert.NotNull(documentNode);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => kb.VerifyAssertionAsync(documentNode.Id));
+    }
+
+    [Fact]
+    public async Task SupersedeAssertion_LinksReplacement_AndRetiresOldFromDue()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("mirror.md", "Mirror arrays track the sun across the sky.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AddDocumentAsync(mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+
+        var graphStore = new SqliteGraphStore(database);
+        var events = await graphStore.GetNodesByKindAsync(NodeKinds.Event);
+        Assert.Equal(2, events.Count);
+        // Identify the two event nodes by their object metadata instead of key internals.
+        KbNode? oldNode = null;
+        KbNode? newNode = null;
+        foreach (var candidate in events)
+        {
+            var metadata = await graphStore.GetNodeMetadataAsync(candidate.Id);
+            if (metadata.GetValueOrDefault("event.object") == "system:heliostat")
+            {
+                oldNode = candidate;
+            }
+            else if (metadata.GetValueOrDefault("event.object") == "system:mirror")
+            {
+                newNode = candidate;
+            }
+        }
+
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+
+        // Age the old assertion so it would be due, then supersede it.
+        await graphStore.StampNodeAssertionAsync(oldNode.Id, DateTimeOffset.UtcNow.AddDays(-2));
+        Assert.Contains(await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(-1)), assertion => assertion.NodeId == oldNode.Id);
+
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        var edges = await graphStore.GetEdgesForNodesAsync(new[] { oldNode.Id });
+        Assert.Contains(edges, edge => edge.Kind == EdgeKinds.Supersedes && edge.SourceNodeId == newNode.Id && edge.TargetNodeId == oldNode.Id);
+        var oldMetadata = await graphStore.GetNodeMetadataAsync(oldNode.Id);
+        Assert.Equal(newNode.Id.ToString(), oldMetadata.GetValueOrDefault("superseded-by-node-id"));
+        Assert.DoesNotContain(await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(-1)), assertion => assertion.NodeId == oldNode.Id);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => kb.SupersedeAssertionAsync(newNode.Id, newNode.Id));
+        var documentNode = await graphStore.GetNodeAsync(NodeKinds.Document, Path.GetFullPath(primary));
+        Assert.NotNull(documentNode);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => kb.SupersedeAssertionAsync(documentNode.Id, newNode.Id));
+    }
+
+    [Fact]
+    public async Task ListChangesSince_ReportsDocumentsAndAssertionsAddedAfterWatermark()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("feed.md", "Atlas controls the solar array.");
+        await kb.AddDocumentAsync(source);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", source);
+
+        // A watermark before everything reports the document and the assertion, oldest first.
+        var feed = await kb.ListChangesSinceAsync(DateTimeOffset.UtcNow.AddMinutes(-5));
+        var documentChange = Assert.Single(feed, change => change.Kind == KbChangeKinds.DocumentChanged);
+        Assert.Equal(Path.GetFullPath(source), documentChange.Document?.SourcePath);
+        Assert.Null(documentChange.Assertion);
+        var added = Assert.Single(feed, change => change.Kind == KbChangeKinds.AssertionAdded);
+        Assert.Equal("system:atlas", added.Assertion?.Key);
+        Assert.Equal("Atlas controls the solar array.", added.Assertion?.Evidence);
+        Assert.Null(added.Document);
+        Assert.True(feed[0].ChangedUtc <= feed[^1].ChangedUtc);
+
+        // A watermark at the newest change leaves nothing: the feed is incremental.
+        var latest = feed.Max(change => change.ChangedUtc);
+        Assert.Empty(await kb.ListChangesSinceAsync(latest));
+
+        // Updating the document after that watermark reports the document again, alone.
+        File.WriteAllText(source, "Atlas controls the solar array and the mirror field.");
+        await kb.UpdateDocumentAsync(source);
+        var afterUpdate = await kb.ListChangesSinceAsync(latest);
+        var updated = Assert.Single(afterUpdate);
+        Assert.Equal(KbChangeKinds.DocumentChanged, updated.Kind);
+        Assert.True(updated.ChangedUtc > latest);
+    }
+
+    [Fact]
+    public async Task ListChangesSince_ReportsVerificationAndSupersedeAtTheirOwnMoments()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var oldSource = WriteFile("old-feed.md", "Zephyr lanterns guide the harbor ferries at night.");
+        var newSource = WriteFile("new-feed.md", "Quill lanterns guide the harbor ferries at dusk.");
+        await kb.AddDocumentAsync(oldSource);
+        await kb.AddDocumentAsync(newSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
+
+        var graphStore = new SqliteGraphStore(database);
+        var oldNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:zephyr");
+        var newNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:quill");
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+
+        // Verify after a watermark taken once everything above exists: the verification
+        // is the only change after it, reported at its own moment rather than the
+        // assertion's, and the earlier registration is not re-reported.
+        var beforeVerify = DateTimeOffset.UtcNow;
+        await kb.VerifyAssertionAsync(oldNode.Id);
+        var afterVerify = await kb.ListChangesSinceAsync(beforeVerify);
+        var verified = Assert.Single(afterVerify);
+        Assert.Equal(KbChangeKinds.AssertionVerified, verified.Kind);
+        Assert.Equal(oldNode.Id, verified.Assertion?.NodeId);
+        Assert.True(verified.ChangedUtc >= beforeVerify);
+
+        // Superseding after a fresh watermark reports only the supersede, for the
+        // replaced assertion, linked to its replacement.
+        var beforeSupersede = DateTimeOffset.UtcNow;
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+        var afterSupersede = await kb.ListChangesSinceAsync(beforeSupersede);
+        var superseded = Assert.Single(afterSupersede);
+        Assert.Equal(KbChangeKinds.AssertionSuperseded, superseded.Kind);
+        Assert.Equal(oldNode.Id, superseded.Assertion?.NodeId);
+        Assert.Equal(newNode.Id, superseded.Assertion?.SupersededByNodeId);
+        Assert.True(superseded.ChangedUtc >= beforeSupersede);
+    }
+
+    [Fact]
+    public async Task ListConflicts_ReportsSameSubjectAndPredicateWithDifferentObjects()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("conflict-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("conflict-related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("conflict-mirror.md", "Mirror arrays track the sun across the sky.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AddDocumentAsync(mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+
+        // No relationships yet: no conflicts.
+        Assert.Empty(await kb.ListConflictsAsync());
+
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        // A single claim cannot conflict with itself.
+        Assert.Empty(await kb.ListConflictsAsync());
+
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        // A different predicate on the same subject is a different claim, not a conflict.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "orbits", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+
+        var conflict = Assert.Single(await kb.ListConflictsAsync());
+        Assert.Equal("system:atlas", conflict.SubjectKey);
+        Assert.Equal("uses", conflict.Predicate);
+        Assert.Equal(
+            new[] { "system:heliostat", "system:mirror" },
+            new[] { conflict.First.ObjectKey, conflict.Second.ObjectKey }.OrderBy(key => key).ToArray());
+        // Both sides carry their evidence, so a verifier can settle the pair in place.
+        Assert.Equal("Atlas controls the solar array.", conflict.First.Evidence);
+        Assert.Equal("unit-test", conflict.First.Provenance);
+    }
+
+    [Fact]
+    public async Task ListConflicts_SupersededAssertionDropsOut_AndBothStayStored()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("conflict2-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("conflict2-related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("conflict2-mirror.md", "Mirror arrays track the sun across the sky.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AddDocumentAsync(mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        Assert.Single(await kb.ListConflictsAsync());
+
+        var graphStore = new SqliteGraphStore(database);
+        var events = await graphStore.GetNodesByKindAsync(NodeKinds.Event);
+        Assert.Equal(2, events.Count);
+        KbNode? oldNode = null;
+        KbNode? newNode = null;
+        foreach (var candidate in events)
+        {
+            var metadata = await graphStore.GetNodeMetadataAsync(candidate.Id);
+            if (metadata.GetValueOrDefault("event.object") == "system:heliostat")
+            {
+                oldNode = candidate;
+            }
+            else if (metadata.GetValueOrDefault("event.object") == "system:mirror")
+            {
+                newNode = candidate;
+            }
+        }
+
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        // The superseded claim is history: the conflict is settled, and nothing was deleted.
+        Assert.Empty(await kb.ListConflictsAsync());
+        Assert.Equal(2, (await graphStore.GetNodesByKindAsync(NodeKinds.Event)).Count);
+    }
+
+    [Fact]
+    public async Task Search_ReportsFreshness_AndExcludesSupersededAssertionEvidenceByDefault()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var oldSource = WriteFile("old.md", "Zephyr lanterns guide the harbor ferries at night.");
+        var newSource = WriteFile("new.md", "Quill lanterns guide the harbor ferries at dusk.");
+        var plainSource = WriteFile("plain.md", "Harbor ferries publish their sailing times each morning.");
+        await kb.AddDocumentAsync(oldSource);
+        await kb.AddDocumentAsync(newSource);
+        await kb.AddDocumentAsync(plainSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
+
+        var graphStore = new SqliteGraphStore(database);
+        var oldNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:zephyr");
+        var newNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:quill");
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        // The superseded mention's evidence chunk is excluded by default.
+        var defaultResults = await kb.SearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5);
+        Assert.DoesNotContain(defaultResults, result => result.SourcePath == Path.GetFullPath(oldSource));
+
+        // Opting in returns it, flagged superseded and carrying its stamps.
+        var included = await kb.SearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5, includeSuperseded: true);
+        var oldHit = Assert.Single(included, result => result.SourcePath == Path.GetFullPath(oldSource));
+        Assert.True(oldHit.IsSuperseded);
+        Assert.NotNull(oldHit.AssertedUtc);
+        Assert.NotNull(oldHit.LastVerifiedUtc);
+        Assert.False(oldHit.AssertedUtcIsBackfilled);
+        Assert.NotNull(oldHit.DocumentUpdatedUtc);
+
+        // A live assertion's evidence hit stays, carrying stamps and not flagged.
+        var live = await kb.SearchAsync("Quill lanterns guide the harbor ferries at dusk.", topK: 5);
+        var newHit = Assert.Single(live, result => result.SourcePath == Path.GetFullPath(newSource));
+        Assert.False(newHit.IsSuperseded);
+        Assert.NotNull(newHit.AssertedUtc);
+        Assert.NotNull(newHit.LastVerifiedUtc);
+        Assert.NotNull(newHit.DocumentUpdatedUtc);
+
+        // A chunk carrying no assertion keeps null stamps and is never excluded.
+        var plain = await kb.SearchAsync("Harbor ferries publish their sailing times each morning.", topK: 5);
+        var plainHit = Assert.Single(plain, result => result.SourcePath == Path.GetFullPath(plainSource));
+        Assert.False(plainHit.IsSuperseded);
+        Assert.Null(plainHit.AssertedUtc);
+        Assert.Null(plainHit.LastVerifiedUtc);
+        Assert.NotNull(plainHit.DocumentUpdatedUtc);
+    }
+
+    [Fact]
+    public async Task GraphSearch_ExcludesSupersededAssertionEvidenceByDefault()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var oldSource = WriteFile("old.md", "Zephyr lanterns guide the harbor ferries at night.");
+        var newSource = WriteFile("new.md", "Quill lanterns guide the harbor ferries at dusk.");
+        await kb.AddDocumentAsync(oldSource);
+        await kb.AddDocumentAsync(newSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
+
+        var graphStore = new SqliteGraphStore(database);
+        var oldNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:zephyr");
+        var newNode = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:quill");
+        Assert.NotNull(oldNode);
+        Assert.NotNull(newNode);
+        await kb.SupersedeAssertionAsync(oldNode.Id, newNode.Id);
+
+        var defaultResults = await kb.GraphSearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5, depth: 1);
+        Assert.DoesNotContain(defaultResults, result => result.SourcePath == Path.GetFullPath(oldSource));
+
+        var included = await kb.GraphSearchAsync("Zephyr lanterns guide the harbor ferries at night.", topK: 5, depth: 1, includeSuperseded: true);
+        var oldHit = Assert.Single(included, result => result.SourcePath == Path.GetFullPath(oldSource));
+        Assert.True(oldHit.IsSuperseded);
+        Assert.NotNull(oldHit.AssertedUtc);
+    }
+
+    [Fact]
+    public async Task Migration_BackfillsAssertionTimestamps_FromOwningDocument_AndMarksBackfilled()
+    {
+        var databasePath = Path.Combine(_directory, "legacy.db");
+        using var database = new KbDatabase(databasePath);
+
+        // Bring the database to the pre-freshness schema only: migration 0001 plus its history row.
+        using (var create = database.CreateCommand("""
+            CREATE TABLE IF NOT EXISTS MigrationHistory (Id TEXT PRIMARY KEY, AppliedUtc TEXT NOT NULL);
+            """))
+        {
+            create.ExecuteNonQuery();
+        }
+
+        using (var first = database.CreateCommand(SqliteSchema.Migrations[0].Sql))
+        {
+            first.ExecuteNonQuery();
+        }
+
+        using (var record = database.CreateCommand("INSERT INTO MigrationHistory (Id, AppliedUtc) VALUES ($id, $utc);"))
+        {
+            record.Parameters.AddWithValue("$id", SqliteSchema.Migrations[0].Id);
+            record.Parameters.AddWithValue("$utc", DateTimeOffset.UtcNow.ToString("O"));
+            record.ExecuteNonQuery();
+        }
+
+        var documentUpdated = new DateTimeOffset(2024, 3, 4, 5, 6, 7, TimeSpan.Zero);
+        using (var insertDoc = database.CreateCommand(
+            "INSERT INTO Documents (Id, SourcePath, Title, ContentHash, ContentType, UpdatedUtc) VALUES (1, 'doc.md', 'doc', 'hash', 'text/markdown', $utc);"))
+        {
+            insertDoc.Parameters.AddWithValue("$utc", documentUpdated.ToString("O"));
+            insertDoc.ExecuteNonQuery();
+        }
+
+        using (var insertNodes = database.CreateCommand("""
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (1, 'chunk', 'doc.md#0', NULL, 1);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (2, 'entity', 'system:atlas', NULL, NULL);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (3, 'event', 'event:orphan', NULL, NULL);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (4, 'document', 'doc.md', NULL, 1);
+            INSERT INTO Edges (SourceNodeId, TargetNodeId, Kind, Weight) VALUES (1, 2, 'mentions', 1.0);
+            """))
+        {
+            insertNodes.ExecuteNonQuery();
+        }
+
+        SqliteSchema.Apply(database.Connection);
+
+        var graphStore = new SqliteGraphStore(database);
+
+        var entity = await graphStore.GetNodeAsync(NodeKinds.Entity, "system:atlas");
+        Assert.NotNull(entity);
+        Assert.Equal(documentUpdated, entity.AssertedUtc);
+        Assert.Equal(entity.AssertedUtc, entity.LastVerifiedUtc);
+        Assert.True(entity.AssertedUtcIsBackfilled);
+
+        // No owning document can be reached, so the migration time is the estimate; still marked.
+        var orphanEvent = await graphStore.GetNodeAsync(NodeKinds.Event, "event:orphan");
+        Assert.NotNull(orphanEvent);
+        Assert.NotNull(orphanEvent.AssertedUtc);
+        Assert.True(orphanEvent.AssertedUtc > documentUpdated);
+        Assert.Equal(orphanEvent.AssertedUtc, orphanEvent.LastVerifiedUtc);
+        Assert.True(orphanEvent.AssertedUtcIsBackfilled);
+
+        // Non-assertion nodes are not stamped or marked.
+        var documentNode = await graphStore.GetNodeAsync(NodeKinds.Document, "doc.md");
+        Assert.NotNull(documentNode);
+        Assert.Null(documentNode.AssertedUtc);
+        Assert.Null(documentNode.LastVerifiedUtc);
+        Assert.False(documentNode.AssertedUtcIsBackfilled);
+    }
 }
