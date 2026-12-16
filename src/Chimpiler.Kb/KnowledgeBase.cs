@@ -10,7 +10,7 @@ namespace Chimpiler.Kb;
 /// Default <see cref="IKnowledgeBase"/>: chunk → embed → store → graph, and
 /// query → embed → vector search → graph expansion → rank.
 /// </summary>
-public sealed class KnowledgeBase : IKnowledgeBase
+public sealed partial class KnowledgeBase : IKnowledgeBase
 {
     private static readonly string[] AgentTraversalEdgeKinds =
     [
@@ -75,7 +75,10 @@ public sealed class KnowledgeBase : IKnowledgeBase
         }
     }
 
-    public async Task<int> AddDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default)
+    public async Task<int> AddDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default) =>
+        (await StageDocumentAsync(path, options, cancellationToken).ConfigureAwait(false)).ChunkCount;
+
+    public async Task<KbStageResult> StageDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default)
     {
         if (!File.Exists(path))
         {
@@ -84,11 +87,29 @@ public sealed class KnowledgeBase : IKnowledgeBase
 
         var fullPath = Path.GetFullPath(path);
         var text = await File.ReadAllTextAsync(fullPath, cancellationToken).ConfigureAwait(false);
-        return await IndexAsync(fullPath, text, options ?? ChunkingOptions.Default, cancellationToken).ConfigureAwait(false);
+        return await IndexAsync(fullPath, text, options ?? ChunkingOptions.Default, cancellationToken, IndexMode.Stage).ConfigureAwait(false);
     }
 
-    public Task RemoveDocumentAsync(string path, CancellationToken cancellationToken = default) =>
-        _vectorStore.RemoveDocumentAsync(Path.GetFullPath(path), cancellationToken);
+    public async Task RemoveDocumentAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var fullPath = Path.GetFullPath(path);
+        await _vectorStore.ExecuteInTransactionAsync(async () =>
+        {
+            var document = await _vectorStore.GetDocumentAsync(fullPath, cancellationToken).ConfigureAwait(false)
+                ?? await _vectorStore.GetDocumentAsync(path, cancellationToken).ConfigureAwait(false);
+            if (document is not null)
+            {
+                // Withdraw the document's assertions before its chunks cascade away;
+                // the provenance rows themselves survive with the source path and hash.
+                var affected = await _graphStore
+                    .SupersedeAssertionSourcesForDocumentAsync(document.Id, DateTimeOffset.UtcNow, cancellationToken)
+                    .ConfigureAwait(false);
+                await WithdrawNodesWithNoLiveSourcesAsync(affected, "source document removed", cancellationToken).ConfigureAwait(false);
+            }
+
+            await _vectorStore.RemoveDocumentAsync(document?.SourcePath ?? fullPath, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+    }
 
     public Task<int> UpdateDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default) =>
         AddDocumentAsync(path, options, cancellationToken);
@@ -96,13 +117,40 @@ public sealed class KnowledgeBase : IKnowledgeBase
     public Task<IReadOnlyList<KbDocument>> ListDocumentsAsync(CancellationToken cancellationToken = default) =>
         _vectorStore.ListDocumentsAsync(cancellationToken);
 
+    public async Task<IReadOnlyList<KbDocument>> ListStagedDocumentsAsync(CancellationToken cancellationToken = default) =>
+        (await _vectorStore.ListDocumentsAsync(cancellationToken).ConfigureAwait(false))
+            .Where(document => document.State == KbDocumentStates.Staged)
+            .OrderBy(document => document.UpdatedUtc)
+            .ThenBy(document => document.Id)
+            .ToList();
+
+    public async Task<KbIndexingStatus> GetIndexingStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var documents = await _vectorStore.ListDocumentsAsync(cancellationToken).ConfigureAwait(false);
+        return new KbIndexingStatus(
+            documents.Count(document => document.State == KbDocumentStates.Legacy),
+            documents.Count(document => document.State == KbDocumentStates.Staged),
+            documents.Count(document => document.State == KbDocumentStates.Asserted));
+    }
+
     public async Task<IReadOnlyList<KbEntity>> ListEntitiesAsync(CancellationToken cancellationToken = default)
     {
         var nodes = await _graphStore.GetNodesByKindAsync(NodeKinds.Entity, cancellationToken).ConfigureAwait(false);
+        var invisible = await GetInvisibleAssertionIdsAsync(nodes.Select(node => node.Id).ToList(), cancellationToken).ConfigureAwait(false);
         var entities = new List<KbEntity>(nodes.Count);
         foreach (var node in nodes)
         {
+            if (invisible.Contains(node.Id))
+            {
+                continue;
+            }
+
             var metadata = await _graphStore.GetNodeMetadataAsync(node.Id, cancellationToken).ConfigureAwait(false);
+            if (metadata.ContainsKey("superseded-by-node-id"))
+            {
+                continue;
+            }
+
             entities.Add(new KbEntity(
                 node.Key,
                 metadata.GetValueOrDefault("entity.kind", "unknown"),
@@ -121,16 +169,62 @@ public sealed class KnowledgeBase : IKnowledgeBase
         ArgumentException.ThrowIfNullOrWhiteSpace(entity.Kind);
         ArgumentException.ThrowIfNullOrWhiteSpace(entity.Surface);
 
-        var sourceChunkNode = await FindEvidenceChunkNodeAsync(sourcePath, evidence, cancellationToken).ConfigureAwait(false);
+        await _vectorStore.ExecuteInTransactionAsync(async () =>
+        {
+            var match = await FindEvidenceChunkNodeAsync(sourcePath, evidence, cancellationToken).ConfigureAwait(false);
+            RequireAssertedOrLegacy(match.Document, "register an entity");
+            await RegisterEntityNodeAsync(
+                entity.Key, entity.Kind, entity.Surface, match, assertionType: null, confidence: null,
+                origin: "standalone-enrichment", cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<long> RegisterEntityNodeAsync(
+        string key,
+        string kind,
+        string surface,
+        EvidenceMatch match,
+        string? assertionType,
+        double? confidence,
+        string origin,
+        CancellationToken cancellationToken)
+    {
         var entityNodeId = await _graphStore
-            .UpsertNodeAsync(NodeKinds.Entity, entity.Key, chunkId: null, documentId: null, cancellationToken)
+            .UpsertNodeAsync(NodeKinds.Entity, key, chunkId: null, documentId: null, cancellationToken)
             .ConfigureAwait(false);
         // The knowledge base stamps assertions itself; caller-supplied stamps are ignored.
         // LastVerifiedUtc starts equal to AssertedUtc (see SqliteGraphStore.StampNodeAssertionAsync).
         await _graphStore.StampNodeAssertionAsync(entityNodeId, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
-        await _graphStore.SetNodeMetadataAsync(entityNodeId, "entity.kind", entity.Kind, cancellationToken).ConfigureAwait(false);
-        await _graphStore.SetNodeMetadataAsync(entityNodeId, "entity.surface", entity.Surface, cancellationToken).ConfigureAwait(false);
-        await _graphStore.AddEdgeAsync(sourceChunkNode.Node.Id, entityNodeId, EdgeKinds.Mentions, 1.0, cancellationToken).ConfigureAwait(false);
+        await _graphStore.SetNodeMetadataAsync(entityNodeId, "entity.kind", kind, cancellationToken).ConfigureAwait(false);
+        await _graphStore.SetNodeMetadataAsync(entityNodeId, "entity.surface", surface, cancellationToken).ConfigureAwait(false);
+        await _graphStore.SetNodeMetadataAsync(entityNodeId, "assertion.origin", origin, cancellationToken).ConfigureAwait(false);
+        if (assertionType is not null)
+        {
+            await _graphStore.SetNodeMetadataAsync(entityNodeId, "assertion.type", assertionType, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (confidence is not null)
+        {
+            await _graphStore.SetNodeMetadataAsync(entityNodeId, "assertion.confidence",
+                confidence.Value.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
+        }
+
+        await ClearWithdrawnMarkersAsync(entityNodeId, cancellationToken).ConfigureAwait(false);
+        await _graphStore.AddEdgeAsync(match.Node.Id, entityNodeId, EdgeKinds.Mentions, 1.0, cancellationToken).ConfigureAwait(false);
+        await _graphStore.RecordAssertionSourceAsync(
+            entityNodeId, match.Document.Id, match.Document.SourcePath, match.Document.ContentHash, cancellationToken).ConfigureAwait(false);
+        return entityNodeId;
+    }
+
+    private static void RequireAssertedOrLegacy(KbDocument document, string action)
+    {
+        if (document.State == KbDocumentStates.Staged)
+        {
+            throw new InvalidOperationException(
+                $"Document {document.Id} ({document.SourcePath}) is staged, so it is not indexed yet and cannot be used to {action}. " +
+                $"Complete intake with 'chimpiler kb assert --doc {document.Id} --assertions <manifest.json>' first; " +
+                "standalone entity/relate commands are enrichment for asserted or legacy documents.");
+        }
     }
 
     public async Task<IReadOnlyList<SearchResult>> SearchAsync(string query, int topK = 5, bool includeSuperseded = false, CancellationToken cancellationToken = default)
@@ -172,6 +266,22 @@ public sealed class KnowledgeBase : IKnowledgeBase
             .Where(traversal => !seedChunkIds.Contains(traversal.ChunkId))
             .ToList();
 
+        // A trail may not pass through an assertion whose source is staged or
+        // superseded: that claim is withdrawn, so it cannot bridge retrieval.
+        var pathNodeIds = traversals.SelectMany(traversal => traversal.NodeIds).Distinct().ToList();
+        var pathNodes = await _graphStore.GetNodesAsync(pathNodeIds, cancellationToken).ConfigureAwait(false);
+        var assertionPathIds = pathNodes
+            .Where(node => node.Kind is NodeKinds.Entity or NodeKinds.Event)
+            .Select(node => node.Id)
+            .ToList();
+        var invisiblePathIds = await GetInvisibleAssertionIdsAsync(assertionPathIds, cancellationToken).ConfigureAwait(false);
+        if (invisiblePathIds.Count > 0)
+        {
+            traversals = traversals
+                .Where(traversal => !traversal.NodeIds.Any(invisiblePathIds.Contains))
+                .ToList();
+        }
+
         var trails = await DescribeTrailsAsync(traversals, cancellationToken).ConfigureAwait(false);
         var neighbourChunks = await _vectorStore.GetChunksAsync(traversals.Select(traversal => traversal.ChunkId).ToList(), cancellationToken).ConfigureAwait(false);
         var neighbours = (await AnnotateResultsAsync(neighbourChunks, cancellationToken).ConfigureAwait(false))
@@ -202,10 +312,27 @@ public sealed class KnowledgeBase : IKnowledgeBase
             throw new ArgumentOutOfRangeException(nameof(relationship), "Relationship confidence must be between 0 and 1.");
         }
 
-        var subject = await RequireEntityAsync(relationship.SubjectKey, cancellationToken).ConfigureAwait(false);
-        var target = await RequireEntityAsync(relationship.ObjectKey, cancellationToken).ConfigureAwait(false);
-        var evidence = await FindEvidenceChunkNodeAsync(relationship.SourcePath, relationship.Evidence, cancellationToken).ConfigureAwait(false);
-        await AddRelationshipEventAsync(subject.Id, target.Id, relationship with { Evidence = evidence.CanonicalEvidence }, evidence.Node.Id, cancellationToken).ConfigureAwait(false);
+        await _vectorStore.ExecuteInTransactionAsync(async () =>
+        {
+            var subject = await RequireEntityAsync(relationship.SubjectKey, cancellationToken).ConfigureAwait(false);
+            var target = await RequireEntityAsync(relationship.ObjectKey, cancellationToken).ConfigureAwait(false);
+            var invisible = await GetInvisibleAssertionIdsAsync(new[] { subject.Id, target.Id }, cancellationToken).ConfigureAwait(false);
+            if (invisible.Count > 0)
+            {
+                var withdrawnKey = invisible.Contains(subject.Id) ? relationship.SubjectKey : relationship.ObjectKey;
+                throw new InvalidOperationException(
+                    $"Entity '{withdrawnKey}' is not a live assertion (its source is staged or superseded). " +
+                    "Assert its source document first, or include the entity in that document's assert manifest.");
+            }
+
+            var evidence = await FindEvidenceChunkNodeAsync(relationship.SourcePath, relationship.Evidence, cancellationToken).ConfigureAwait(false);
+            RequireAssertedOrLegacy(evidence.Document, "add a relationship");
+            var eventNodeId = await AddRelationshipEventAsync(
+                subject.Id, target.Id, relationship with { Evidence = evidence.CanonicalEvidence },
+                evidence.Node.Id, assertionType: null, cancellationToken).ConfigureAwait(false);
+            await _graphStore.RecordAssertionSourceAsync(
+                eventNodeId, evidence.Document.Id, evidence.Document.SourcePath, evidence.Document.ContentHash, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<KbAssertion>> GetDueForReviewAsync(DateTimeOffset cutoff, CancellationToken cancellationToken = default)
@@ -213,9 +340,11 @@ public sealed class KnowledgeBase : IKnowledgeBase
         var assertions = new List<KbAssertion>();
         foreach (var kind in new[] { NodeKinds.Entity, NodeKinds.Event })
         {
-            foreach (var node in await _graphStore.GetNodesByKindAsync(kind, cancellationToken).ConfigureAwait(false))
+            var nodes = await _graphStore.GetNodesByKindAsync(kind, cancellationToken).ConfigureAwait(false);
+            var invisible = await GetInvisibleAssertionIdsAsync(nodes.Select(node => node.Id).ToList(), cancellationToken).ConfigureAwait(false);
+            foreach (var node in nodes)
             {
-                if (node.AssertedUtc is null)
+                if (node.AssertedUtc is null || invisible.Contains(node.Id))
                 {
                     continue;
                 }
@@ -281,9 +410,19 @@ public sealed class KnowledgeBase : IKnowledgeBase
 
         foreach (var document in await _vectorStore.ListDocumentsAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (document.UpdatedUtc > watermark)
+            // A staged document is not indexed yet, so it does not enter the feed;
+            // it appears when asserted, at the assert moment.
+            if (document.State == KbDocumentStates.Staged)
             {
-                changes.Add(new KbChange(KbChangeKinds.DocumentChanged, document.UpdatedUtc, Document: document));
+                continue;
+            }
+
+            var changedUtc = document.AssertedUtc is { } assertedUtc && assertedUtc > document.UpdatedUtc
+                ? assertedUtc
+                : document.UpdatedUtc;
+            if (changedUtc > watermark)
+            {
+                changes.Add(new KbChange(KbChangeKinds.DocumentChanged, changedUtc, Document: document));
             }
         }
 
@@ -297,9 +436,11 @@ public sealed class KnowledgeBase : IKnowledgeBase
         }
 
         var nodesById = nodesByKind.ToDictionary(node => node.Id);
+        var invisibleAssertions = await GetInvisibleAssertionIdsAsync(
+            nodesByKind.Select(node => node.Id).ToList(), cancellationToken).ConfigureAwait(false);
         foreach (var node in nodesByKind)
         {
-            if (node.AssertedUtc is not { } assertedUtc)
+            if (node.AssertedUtc is not { } assertedUtc || invisibleAssertions.Contains(node.Id))
             {
                 continue;
             }
@@ -349,9 +490,12 @@ public sealed class KnowledgeBase : IKnowledgeBase
     public async Task<IReadOnlyList<KbConflict>> ListConflictsAsync(CancellationToken cancellationToken = default)
     {
         var live = new List<KbAssertion>();
-        foreach (var node in await _graphStore.GetNodesByKindAsync(NodeKinds.Event, cancellationToken).ConfigureAwait(false))
+        var eventNodes = await _graphStore.GetNodesByKindAsync(NodeKinds.Event, cancellationToken).ConfigureAwait(false);
+        var invisibleEvents = await GetInvisibleAssertionIdsAsync(
+            eventNodes.Select(node => node.Id).ToList(), cancellationToken).ConfigureAwait(false);
+        foreach (var node in eventNodes)
         {
-            if (node.AssertedUtc is null)
+            if (node.AssertedUtc is null || invisibleEvents.Contains(node.Id))
             {
                 continue;
             }
@@ -444,7 +588,7 @@ public sealed class KnowledgeBase : IKnowledgeBase
         foreach (var assertionId in assertionNodes.Keys)
         {
             var metadata = await _graphStore.GetNodeMetadataAsync(assertionId, cancellationToken).ConfigureAwait(false);
-            supersededById[assertionId] = metadata.ContainsKey("superseded-by-node-id");
+            supersededById[assertionId] = metadata.ContainsKey("superseded-by-node-id") || metadata.ContainsKey("withdrawn-utc");
         }
 
         var chunkNodeByChunkId = chunkNodes.ToDictionary(node => node.ChunkId!.Value, node => node.Id);
@@ -495,28 +639,28 @@ public sealed class KnowledgeBase : IKnowledgeBase
 
         string? evidence = null;
         string? sourcePath = null;
-        KbEdge? evidenceEdge = null;
+        var evidenceEdgeKind = node.Kind == NodeKinds.Event ? EdgeKinds.Evidence : EdgeKinds.Mentions;
         if (node.Kind == NodeKinds.Event)
         {
             evidence = metadata.GetValueOrDefault("event.evidence");
-            evidenceEdge = edges.FirstOrDefault(edge => edge.Kind == EdgeKinds.Evidence && edge.TargetNodeId == node.Id);
-        }
-        else if (node.Kind == NodeKinds.Entity)
-        {
-            evidenceEdge = edges.FirstOrDefault(edge => edge.Kind == EdgeKinds.Mentions && edge.TargetNodeId == node.Id);
         }
 
-        if (evidenceEdge is not null)
+        // GetChunksAsync never returns staged chunks, so trying each evidence edge
+        // resolves provenance through a visible source when one exists.
+        foreach (var evidenceEdge in edges.Where(edge => edge.Kind == evidenceEdgeKind && edge.TargetNodeId == node.Id))
         {
             var chunkNode = (await _graphStore.GetNodesAsync(new[] { evidenceEdge.SourceNodeId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
-            if (chunkNode?.ChunkId is { } chunkId)
+            if (chunkNode?.ChunkId is not { } chunkId)
             {
-                var chunk = (await _vectorStore.GetChunksAsync(new[] { chunkId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
-                if (chunk is not null)
-                {
-                    sourcePath = chunk.SourcePath;
-                    evidence ??= chunk.Text;
-                }
+                continue;
+            }
+
+            var chunk = (await _vectorStore.GetChunksAsync(new[] { chunkId }, cancellationToken).ConfigureAwait(false)).FirstOrDefault();
+            if (chunk is not null)
+            {
+                sourcePath = chunk.SourcePath;
+                evidence ??= chunk.Text;
+                break;
             }
         }
 
@@ -552,12 +696,13 @@ public sealed class KnowledgeBase : IKnowledgeBase
         {
             if (!File.Exists(document.SourcePath))
             {
-                await _vectorStore.RemoveDocumentAsync(document.SourcePath, cancellationToken).ConfigureAwait(false);
+                await RemoveDocumentAsync(document.SourcePath, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
             var text = await File.ReadAllTextAsync(document.SourcePath, cancellationToken).ConfigureAwait(false);
-            total += await IndexAsync(document.SourcePath, text, options ?? ChunkingOptions.Default, cancellationToken, force: true).ConfigureAwait(false);
+            var result = await IndexAsync(document.SourcePath, text, options ?? ChunkingOptions.Default, cancellationToken, IndexMode.Rebuild).ConfigureAwait(false);
+            total += result.ChunkCount;
         }
 
         await _vectorStore.SetSettingAsync("embedding.provider", _embeddingProvider.Name, cancellationToken).ConfigureAwait(false);
@@ -568,70 +713,134 @@ public sealed class KnowledgeBase : IKnowledgeBase
     public Task OptimizeAsync(CancellationToken cancellationToken = default) =>
         _vectorStore.OptimizeAsync(cancellationToken);
 
-    private async Task<int> IndexAsync(
+    private enum IndexMode
+    {
+        Stage,
+        Rebuild
+    }
+
+    private async Task<KbStageResult> IndexAsync(
         string fullPath,
         string text,
         ChunkingOptions options,
         CancellationToken cancellationToken,
-        bool force = false)
+        IndexMode mode)
     {
         var contentType = ContentTypes.FromPath(fullPath);
         var contentHash = ComputeHash(text);
+        var existing = await _vectorStore.GetDocumentAsync(fullPath, cancellationToken).ConfigureAwait(false);
+        var unchanged = existing is not null &&
+            string.Equals(existing.ContentHash, contentHash, StringComparison.Ordinal);
 
-        // Unchanged documents are skipped entirely. Corpus-wide adds run on
+        // Unchanged documents are skipped entirely on add. Corpus-wide adds run on
         // a schedule against a shared database; re-embedding and rewriting
         // every document each run is what held the write lock long enough
-        // for concurrent commands to collide.
-        if (!force)
+        // for concurrent commands to collide. The document keeps its state:
+        // asserted stays indexed, staged stays awaiting assertion, legacy stays
+        // visible and backfillable.
+        if (mode == IndexMode.Stage && unchanged)
         {
-            var existing = await _vectorStore.GetDocumentAsync(fullPath, cancellationToken).ConfigureAwait(false);
-            if (existing is not null &&
-                string.Equals(existing.ContentHash, contentHash, StringComparison.Ordinal))
-            {
-                var existingChunks = await _vectorStore
-                    .GetChunksForDocumentAsync(existing.Id, cancellationToken)
-                    .ConfigureAwait(false);
-                if (existingChunks.Count > 0)
-                {
-                    return existingChunks.Count;
-                }
-            }
+            var existingChunks = await _vectorStore
+                .GetChunksForDocumentAsync(existing!.Id, cancellationToken)
+                .ConfigureAwait(false);
+            return new KbStageResult(existing, existingChunks.Count, $"unchanged-{existing.State}");
         }
+
+        // A rebuild re-embeds unchanged content in place, preserving state and
+        // assertions. Changed content is new content however it arrives, so it
+        // stages and withdraws the prior version's assertions.
+        var preserve = mode == IndexMode.Rebuild && unchanged;
+        var state = preserve ? existing!.State : KbDocumentStates.Staged;
+        var stagedReason = preserve
+            ? existing!.StagedReason
+            : existing is null
+                ? "new document awaiting extraction"
+                : "document changed; awaiting re-extraction";
 
         // Chunk and embed before touching the database, so the write
         // transaction below is short and never spans model inference.
         var chunks = _chunkers.Chunk(contentType, text, options);
-        if (chunks.Count == 0)
-        {
-            return 0;
-        }
+        var embeddings = chunks.Count == 0
+            ? Array.Empty<float[]>()
+            : await _embeddingProvider
+                .EmbedDocumentsAsync(chunks.Select(c => c.Text).ToList(), cancellationToken)
+                .ConfigureAwait(false);
 
-        var embeddings = await _embeddingProvider
-            .EmbedDocumentsAsync(chunks.Select(c => c.Text).ToList(), cancellationToken)
-            .ConfigureAwait(false);
-
-        var chunkCount = 0;
+        KbStageResult? result = null;
         await _vectorStore.ExecuteInTransactionAsync(async () =>
         {
-            chunkCount = await WriteIndexedDocumentAsync(
-                fullPath, contentHash, contentType, chunks, embeddings, cancellationToken).ConfigureAwait(false);
+            result = await WriteIndexedDocumentAsync(
+                fullPath, contentHash, contentType, chunks, embeddings,
+                existing, state, stagedReason, preserve, cancellationToken).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
-        return chunkCount;
+        return result!;
     }
 
-    private async Task<int> WriteIndexedDocumentAsync(
+    private async Task<KbStageResult> WriteIndexedDocumentAsync(
         string fullPath,
         string contentHash,
         string contentType,
         IReadOnlyList<TextChunk> chunks,
         IReadOnlyList<float[]> embeddings,
+        KbDocument? existing,
+        string state,
+        string? stagedReason,
+        bool preserveAssertions,
         CancellationToken cancellationToken)
     {
+        // Capture evidence edges before clearing chunks deletes their chunk nodes,
+        // so a preserving rebuild can reattach assertions to the rewritten chunks.
+        var preservedEdges = new List<(int Ordinal, long TargetNodeId, string Kind)>();
+        if (existing is not null && preserveAssertions)
+        {
+            var oldChunks = await _vectorStore.GetChunksForDocumentAsync(existing.Id, cancellationToken).ConfigureAwait(false);
+            // EmbeddedKbChunk carries no ordinal; chunk nodes are keyed by ordinal.
+            var oldChunkNodes = (await _graphStore
+                    .GetNodesForChunksAsync(oldChunks.Select(chunk => chunk.Id).ToList(), cancellationToken)
+                    .ConfigureAwait(false))
+                .Where(node => node.Kind == NodeKinds.Chunk)
+                .ToList();
+            var ordinalByNodeId = new Dictionary<long, int>();
+            foreach (var node in oldChunkNodes)
+            {
+                var hashIndex = node.Key.LastIndexOf('#');
+                if (hashIndex >= 0 && int.TryParse(node.Key[(hashIndex + 1)..], out var ordinal))
+                {
+                    ordinalByNodeId[node.Id] = ordinal;
+                }
+            }
+
+            var edges = await _graphStore
+                .GetEdgesForNodesAsync(oldChunkNodes.Select(node => node.Id).ToList(), cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var edge in edges)
+            {
+                if ((edge.Kind == EdgeKinds.Mentions || edge.Kind == EdgeKinds.Evidence) &&
+                    ordinalByNodeId.TryGetValue(edge.SourceNodeId, out var ordinal))
+                {
+                    preservedEdges.Add((ordinal, edge.TargetNodeId, edge.Kind));
+                }
+            }
+        }
+
+        if (existing is not null && !preserveAssertions)
+        {
+            // The prior version's assertions are withdrawn in the same transaction
+            // that stages the new version: an assertion node is only withdrawn when
+            // no other document still asserts it.
+            var affected = await _graphStore
+                .SupersedeAssertionSourcesForDocumentAsync(existing.Id, DateTimeOffset.UtcNow, cancellationToken)
+                .ConfigureAwait(false);
+            await WithdrawNodesWithNoLiveSourcesAsync(affected, "source document changed", cancellationToken).ConfigureAwait(false);
+        }
+
         var documentId = await _vectorStore.UpsertDocumentAsync(
             fullPath,
             Path.GetFileName(fullPath),
             contentHash,
             contentType,
+            state,
+            stagedReason,
             cancellationToken).ConfigureAwait(false);
 
         await _vectorStore.ClearChunksAsync(documentId, cancellationToken).ConfigureAwait(false);
@@ -642,6 +851,7 @@ public sealed class KnowledgeBase : IKnowledgeBase
 
         long? previousNodeId = null;
         var headingNodes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var chunkNodeIdByOrdinal = new Dictionary<int, long>();
 
         for (var i = 0; i < chunks.Count; i++)
         {
@@ -659,6 +869,7 @@ public sealed class KnowledgeBase : IKnowledgeBase
             var chunkNodeId = await _graphStore
                 .UpsertNodeAsync(NodeKinds.Chunk, $"{fullPath}#{chunk.Ordinal}", chunkId, documentId, cancellationToken)
                 .ConfigureAwait(false);
+            chunkNodeIdByOrdinal[chunk.Ordinal] = chunkNodeId;
 
             await _graphStore.AddEdgeAsync(documentNodeId, chunkNodeId, EdgeKinds.Contains, 1.0, cancellationToken).ConfigureAwait(false);
             if (previousNodeId is { } previous)
@@ -682,14 +893,30 @@ public sealed class KnowledgeBase : IKnowledgeBase
             previousNodeId = chunkNodeId;
         }
 
-        return chunks.Count;
+        foreach (var (ordinal, targetNodeId, kind) in preservedEdges)
+        {
+            // Chunking may produce fewer chunks than before; clamp to the last one.
+            var targetOrdinal = chunkNodeIdByOrdinal.Count == 0
+                ? (int?)null
+                : Math.Min(ordinal, chunkNodeIdByOrdinal.Keys.Max());
+            if (targetOrdinal is { } clamped &&
+                chunkNodeIdByOrdinal.TryGetValue(clamped, out var chunkNodeId))
+            {
+                await _graphStore.AddEdgeAsync(chunkNodeId, targetNodeId, kind, 1.0, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        var document = await _vectorStore.GetDocumentByIdAsync(documentId, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Document {documentId} vanished while staging.");
+        return new KbStageResult(document, chunks.Count, preserveAssertions ? $"unchanged-{document.State}" : "staged");
     }
 
-    private async Task AddRelationshipEventAsync(
+    private async Task<long> AddRelationshipEventAsync(
         long subjectNodeId,
         long objectNodeId,
         KbEntityRelationship relationship,
         long? chunkNodeId,
+        string? assertionType,
         CancellationToken cancellationToken)
     {
         var eventKey = $"event:{subjectNodeId}:{relationship.Predicate}:{objectNodeId}:{ComputeHash(relationship.Evidence)[..16]}";
@@ -703,6 +930,15 @@ public sealed class KnowledgeBase : IKnowledgeBase
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.provenance", relationship.Provenance, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.subject", relationship.SubjectKey, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.object", relationship.ObjectKey, cancellationToken).ConfigureAwait(false);
+        await _graphStore.SetNodeMetadataAsync(eventNodeId, "assertion.confidence",
+            relationship.Confidence.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
+        if (assertionType is not null)
+        {
+            await _graphStore.SetNodeMetadataAsync(eventNodeId, "assertion.type", assertionType, cancellationToken).ConfigureAwait(false);
+            await _graphStore.SetNodeMetadataAsync(eventNodeId, "assertion.origin", "document-assert", cancellationToken).ConfigureAwait(false);
+        }
+
+        await ClearWithdrawnMarkersAsync(eventNodeId, cancellationToken).ConfigureAwait(false);
         await _graphStore.AddEdgeAsync(subjectNodeId, eventNodeId, EdgeKinds.Subject, relationship.Confidence, cancellationToken).ConfigureAwait(false);
         await _graphStore.AddEdgeAsync(eventNodeId, objectNodeId, EdgeKinds.Object, relationship.Confidence, cancellationToken).ConfigureAwait(false);
         if (chunkNodeId is { } sourceChunkNodeId)
@@ -713,11 +949,13 @@ public sealed class KnowledgeBase : IKnowledgeBase
         {
             await _graphStore.AddEdgeAsync(subjectNodeId, objectNodeId, EdgeKinds.AgentAsserted, relationship.Confidence, cancellationToken).ConfigureAwait(false);
         }
+
+        return eventNodeId;
     }
 
     private async Task<KbNode> RequireEntityAsync(string key, CancellationToken cancellationToken) =>
         await _graphStore.GetNodeAsync(NodeKinds.Entity, key, cancellationToken).ConfigureAwait(false)
-        ?? throw new InvalidOperationException($"Entity '{key}' is not indexed. Run 'chimpiler kb entities' to list available entity keys.");
+        ?? throw new InvalidOperationException($"Entity '{key}' is not a live assertion. Run 'chimpiler kb entities' to list available entity keys.");
 
     private async Task<IReadOnlyDictionary<long, string>> DescribeTrailsAsync(
         IReadOnlyList<GraphTraversal> traversals,
@@ -830,11 +1068,18 @@ public sealed class KnowledgeBase : IKnowledgeBase
     private async Task<EvidenceMatch> FindEvidenceChunkNodeAsync(string sourcePath, string evidence, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(evidence);
-
         var fullPath = Path.GetFullPath(sourcePath);
         var document = await _vectorStore.GetDocumentAsync(fullPath, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException($"Source '{fullPath}' is not indexed. Index it before adding graph evidence.");
+            ?? await _vectorStore.GetDocumentAsync(sourcePath, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException(
+                $"Source '{fullPath}' is not in the knowledge base. Stage it with 'chimpiler kb add' and complete indexing with 'chimpiler kb assert' before adding graph evidence.");
+        return await FindEvidenceChunkNodeAsync(document, evidence, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<EvidenceMatch> FindEvidenceChunkNodeAsync(KbDocument document, string evidence, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(evidence);
+
         var chunks = await _vectorStore.GetChunksForDocumentAsync(document.Id, cancellationToken).ConfigureAwait(false);
         var evidenceChunk = chunks
             .Select(chunk => new { Chunk = chunk, Match = FindEvidenceMatch(chunk.Text, evidence) })
@@ -843,7 +1088,8 @@ public sealed class KnowledgeBase : IKnowledgeBase
         {
             var excerpts = string.Join(Environment.NewLine, chunks.Take(3).Select(chunk => $"- {Excerpt(chunk.Text)}"));
             throw new InvalidOperationException(
-                $"The supplied evidence was not found in indexed source '{fullPath}'. Try an exact source span or normalized Markdown text. Candidate excerpts:{Environment.NewLine}{excerpts}");
+                $"The supplied evidence was not found in document {document.Id} ('{document.SourcePath}'). " +
+                $"Evidence must be quoted from that document; try an exact source span or normalized Markdown text. Candidate excerpts:{Environment.NewLine}{excerpts}");
         }
 
         var node = (await _graphStore
@@ -852,7 +1098,8 @@ public sealed class KnowledgeBase : IKnowledgeBase
             .SingleOrDefault(candidate => candidate.Kind == NodeKinds.Chunk);
         return new EvidenceMatch(
             node ?? throw new InvalidOperationException($"No graph node exists for evidence chunk {evidenceChunk.Chunk.Id}."),
-            evidenceChunk.Match!);
+            evidenceChunk.Match!,
+            document);
     }
 
     private static string? FindEvidenceMatch(string source, string evidence)
@@ -889,7 +1136,7 @@ public sealed class KnowledgeBase : IKnowledgeBase
         return singleLine.Length <= 180 ? singleLine : singleLine[..180] + "\u2026";
     }
 
-    private sealed record EvidenceMatch(KbNode Node, string CanonicalEvidence);
+    private sealed record EvidenceMatch(KbNode Node, string CanonicalEvidence, KbDocument Document);
 
     private static string ComputeHash(string text) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));

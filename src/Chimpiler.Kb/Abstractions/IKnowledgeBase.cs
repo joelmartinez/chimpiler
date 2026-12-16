@@ -7,8 +7,32 @@ public interface IKnowledgeBase
 {
     Task InitializeAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>Adds or replaces a document from disk. Returns the number of chunks indexed.</summary>
+    /// <summary>
+    /// Stages a document from disk: chunks and embeds it, invisible to retrieval,
+    /// until extraction is asserted with <see cref="AssertDocumentAsync"/>. An
+    /// unchanged asserted document is a no-op. Returns the chunk count; staging
+    /// alone is not indexing success.
+    /// </summary>
     Task<int> AddDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Stages a document like <see cref="AddDocumentAsync"/> and reports the stored document and outcome.</summary>
+    Task<KbStageResult> StageDocumentAsync(string path, ChunkingOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Completes indexing for a staged or legacy document: validates the extraction
+    /// manifest (evidence in that document, stated/inferred classification with the
+    /// inferred-confidence cap, alias collisions, relationship endpoints, and the
+    /// zero-assertion reason gate) and registers every assertion atomically. Any
+    /// failure rolls back, leaves the document staged, and records the reason.
+    /// <paramref name="documentReference"/> is a document id or source path.
+    /// </summary>
+    Task<KbAssertResult> AssertDocumentAsync(string documentReference, KbAssertionManifest manifest, CancellationToken cancellationToken = default);
+
+    /// <summary>Lists staged documents awaiting assertion, oldest first, with their reasons.</summary>
+    Task<IReadOnlyList<KbDocument>> ListStagedDocumentsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Counts documents by lifecycle state, for staged and legacy-backfill progress.</summary>
+    Task<KbIndexingStatus> GetIndexingStatusAsync(CancellationToken cancellationToken = default);
 
     Task RemoveDocumentAsync(string path, CancellationToken cancellationToken = default);
 
@@ -18,11 +42,16 @@ public interface IKnowledgeBase
 
     Task<IReadOnlyList<KbEntity>> ListEntitiesAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>Registers an agent-verified entity mention tied to evidence in an indexed source.</summary>
+    /// <summary>
+    /// Registers an agent-verified entity mention tied to evidence in an asserted or
+    /// legacy source. This is enrichment of an already-indexed document; intake of a
+    /// staged document goes through <see cref="AssertDocumentAsync"/>, and registering
+    /// against a staged source is rejected.
+    /// </summary>
     Task RegisterEntityAsync(KbEntityMention entity, string evidence, string sourcePath, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Vector search. Each hit carries its document's update time and, when its chunk is
+    /// Vector search over asserted and legacy documents; staged documents are excluded. Each hit carries its document's update time and, when its chunk is
     /// evidence for assertions, the oldest asserted and last-verified stamps among them.
     /// Hits whose chunk carries only superseded assertions are excluded unless
     /// <paramref name="includeSuperseded"/> is set, in which case they are flagged
@@ -37,7 +66,11 @@ public interface IKnowledgeBase
     /// </summary>
     Task<IReadOnlyList<SearchResult>> GraphSearchAsync(string query, int topK = 5, int depth = 1, bool includeSuperseded = false, CancellationToken cancellationToken = default);
 
-    /// <summary>Adds an agent-confirmed relationship between previously registered entity keys.</summary>
+    /// <summary>
+    /// Adds an agent-confirmed relationship between previously registered live entity
+    /// keys, as enrichment of an asserted or legacy source. Staged sources are rejected;
+    /// intake goes through <see cref="AssertDocumentAsync"/>.
+    /// </summary>
     Task AddEntityRelationshipAsync(KbEntityRelationship relationship, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -82,7 +115,11 @@ public interface IKnowledgeBase
     /// </summary>
     Task<IReadOnlyList<KbConflict>> ListConflictsAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>Re-chunks and re-embeds every known document.</summary>
+    /// <summary>
+    /// Re-chunks and re-embeds every known document, preserving each document's
+    /// lifecycle state and assertions when its content is unchanged. A document
+    /// whose content changed stages again and withdraws its prior assertions.
+    /// </summary>
     Task<int> RebuildAsync(ChunkingOptions? options = null, CancellationToken cancellationToken = default);
 
     Task OptimizeAsync(CancellationToken cancellationToken = default);

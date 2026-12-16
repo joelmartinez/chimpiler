@@ -15,9 +15,22 @@ public interface IVectorStore
     /// </summary>
     Task ExecuteInTransactionAsync(Func<Task> work, CancellationToken cancellationToken = default);
 
-    Task<long> UpsertDocumentAsync(string sourcePath, string title, string contentHash, string contentType, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Inserts or replaces a document row in the given lifecycle state. Staging a
+    /// document clears its asserted stamp and zero-assertion reason; writing it
+    /// back in a non-staged state (a rebuild that preserves state) keeps them.
+    /// </summary>
+    Task<long> UpsertDocumentAsync(string sourcePath, string title, string contentHash, string contentType, string state, string? stagedReason, CancellationToken cancellationToken = default);
 
     Task<KbDocument?> GetDocumentAsync(string sourcePath, CancellationToken cancellationToken = default);
+
+    Task<KbDocument?> GetDocumentByIdAsync(long documentId, CancellationToken cancellationToken = default);
+
+    /// <summary>Marks a document asserted: visible, with the assert completion time and any zero-assertion reason.</summary>
+    Task MarkDocumentAssertedAsync(long documentId, DateTimeOffset assertedUtc, string? noAssertionsReason, CancellationToken cancellationToken = default);
+
+    /// <summary>Records why a document is waiting or why its last assert attempt failed, without changing its state.</summary>
+    Task SetStagedReasonAsync(long documentId, string reason, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<KbDocument>> ListDocumentsAsync(CancellationToken cancellationToken = default);
 
@@ -30,9 +43,10 @@ public interface IVectorStore
 
     Task<IReadOnlyList<EmbeddedKbChunk>> GetChunksForDocumentAsync(long documentId, CancellationToken cancellationToken = default);
 
-    /// <summary>Returns the <paramref name="topK"/> chunks most similar to <paramref name="queryEmbedding"/>.</summary>
+    /// <summary>Returns the <paramref name="topK"/> chunks most similar to <paramref name="queryEmbedding"/>. Staged documents are never returned.</summary>
     Task<IReadOnlyList<SearchResult>> SearchAsync(float[] queryEmbedding, string providerName, int topK, CancellationToken cancellationToken = default);
 
+    /// <summary>Fetches chunks by id for graph expansion. Chunks of staged documents are never returned.</summary>
     Task<IReadOnlyList<SearchResult>> GetChunksAsync(IReadOnlyCollection<long> chunkIds, CancellationToken cancellationToken = default);
 
     Task<string?> GetSettingAsync(string key, CancellationToken cancellationToken = default);

@@ -1,13 +1,26 @@
 namespace Chimpiler.Kb.Models;
 
-/// <summary>A source document tracked by the knowledge base.</summary>
+/// <summary>
+/// A source document tracked by the knowledge base. <see cref="State"/> is one
+/// of <see cref="KbDocumentStates"/>: staged documents are stored but
+/// invisible to retrieval until extraction is asserted for them, asserted
+/// documents completed indexing, and legacy documents predate staged indexing.
+/// <see cref="StagedReason"/> says why a staged document is waiting (or why the
+/// last assert attempt failed); <see cref="AssertedUtc"/> is when the assert
+/// step last completed; <see cref="NoAssertionsReason"/> records the explicit
+/// reason when a document was asserted with zero assertions.
+/// </summary>
 public sealed record KbDocument(
     long Id,
     string SourcePath,
     string Title,
     string ContentHash,
     string ContentType,
-    DateTimeOffset UpdatedUtc);
+    DateTimeOffset UpdatedUtc,
+    string State = KbDocumentStates.Legacy,
+    string? StagedReason = null,
+    DateTimeOffset? AssertedUtc = null,
+    string? NoAssertionsReason = null);
 
 /// <summary>A chunk of a document that is individually embedded and searchable.</summary>
 public sealed record KbChunk(

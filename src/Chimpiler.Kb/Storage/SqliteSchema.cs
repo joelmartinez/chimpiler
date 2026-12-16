@@ -101,6 +101,51 @@ public static class SqliteSchema
                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
                 AssertedUtcIsBackfilled = 1
             WHERE Kind IN ('entity', 'event');
+            """),
+        // Staged indexing: indexing is only complete once extraction has been
+        // asserted for a document. Existing documents become 'legacy' (visible,
+        // backfillable through the assert step); newly added or changed
+        // documents stage as 'staged' (invisible) until asserted.
+        // AssertionSources records which document version asserted each entity
+        // or relationship event, so a changed document can withdraw its prior
+        // assertions after their evidence chunks have been deleted. Existing
+        // assertions are backfilled from their mentions/evidence edges.
+        ("0003_staged_indexing", """
+            ALTER TABLE Documents ADD COLUMN State TEXT NOT NULL DEFAULT 'legacy';
+            ALTER TABLE Documents ADD COLUMN StagedReason TEXT NULL;
+            ALTER TABLE Documents ADD COLUMN AssertedUtc TEXT NULL;
+            ALTER TABLE Documents ADD COLUMN NoAssertionsReason TEXT NULL;
+
+            CREATE TABLE IF NOT EXISTS AssertionSources (
+                Id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                NodeId        INTEGER NOT NULL REFERENCES Nodes(Id) ON DELETE CASCADE,
+                DocumentId    INTEGER NULL REFERENCES Documents(Id) ON DELETE SET NULL,
+                SourcePath    TEXT NOT NULL,
+                ContentHash   TEXT NOT NULL,
+                State         TEXT NOT NULL DEFAULT 'live',
+                CreatedUtc    TEXT NOT NULL,
+                SupersededUtc TEXT NULL,
+                UNIQUE(NodeId, DocumentId, ContentHash)
+            );
+            CREATE INDEX IF NOT EXISTS IX_AssertionSources_NodeId ON AssertionSources(NodeId);
+            CREATE INDEX IF NOT EXISTS IX_AssertionSources_DocumentId ON AssertionSources(DocumentId);
+
+            INSERT OR IGNORE INTO AssertionSources
+                (NodeId, DocumentId, SourcePath, ContentHash, State, CreatedUtc)
+            SELECT DISTINCT
+                edge.TargetNodeId,
+                doc.Id,
+                doc.SourcePath,
+                doc.ContentHash,
+                'live',
+                COALESCE(target.AssertedUtc, doc.UpdatedUtc)
+            FROM Edges edge
+            JOIN Nodes source ON source.Id = edge.SourceNodeId
+            JOIN Documents doc ON doc.Id = source.DocumentId
+            JOIN Nodes target ON target.Id = edge.TargetNodeId
+            WHERE edge.Kind IN ('mentions', 'evidence')
+              AND target.Kind IN ('entity', 'event')
+              AND source.DocumentId IS NOT NULL;
             """)
     };
 

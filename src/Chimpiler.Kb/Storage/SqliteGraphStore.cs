@@ -98,6 +98,99 @@ public sealed class SqliteGraphStore : IGraphStore
         return metadata;
     }
 
+    public async Task DeleteNodeMetadataAsync(long nodeId, string key, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand(
+            "DELETE FROM NodeMetadata WHERE NodeId = $node AND Key = $key;");
+        command.Parameters.AddWithValue("$node", nodeId);
+        command.Parameters.AddWithValue("$key", key);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RecordAssertionSourceAsync(long nodeId, long documentId, string sourcePath, string contentHash, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand("""
+            INSERT INTO AssertionSources (NodeId, DocumentId, SourcePath, ContentHash, State, CreatedUtc)
+            VALUES ($node, $doc, $path, $hash, 'live', $utc)
+            ON CONFLICT(NodeId, DocumentId, ContentHash) DO UPDATE SET
+                SourcePath = excluded.SourcePath,
+                State = 'live',
+                SupersededUtc = NULL;
+            """);
+        command.Parameters.AddWithValue("$node", nodeId);
+        command.Parameters.AddWithValue("$doc", documentId);
+        command.Parameters.AddWithValue("$path", sourcePath);
+        command.Parameters.AddWithValue("$hash", contentHash);
+        command.Parameters.AddWithValue("$utc", DateTimeOffset.UtcNow.ToString("O"));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<long>> SupersedeAssertionSourcesForDocumentAsync(long documentId, DateTimeOffset supersededUtc, CancellationToken cancellationToken = default)
+    {
+        var affected = new List<long>();
+        using (var select = _database.CreateCommand(
+                   "SELECT DISTINCT NodeId FROM AssertionSources WHERE DocumentId = $doc AND State = 'live';"))
+        {
+            select.Parameters.AddWithValue("$doc", documentId);
+            using var reader = await select.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                affected.Add(reader.GetInt64(0));
+            }
+        }
+
+        if (affected.Count == 0)
+        {
+            return affected;
+        }
+
+        using var command = _database.CreateCommand("""
+            UPDATE AssertionSources
+            SET State = 'superseded', SupersededUtc = $utc
+            WHERE DocumentId = $doc AND State = 'live';
+            """);
+        command.Parameters.AddWithValue("$doc", documentId);
+        command.Parameters.AddWithValue("$utc", supersededUtc.ToString("O"));
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return affected;
+    }
+
+    public async Task<IReadOnlyList<KbAssertionSource>> GetAssertionSourcesAsync(IReadOnlyCollection<long> nodeIds, CancellationToken cancellationToken = default)
+    {
+        if (nodeIds.Count == 0)
+        {
+            return Array.Empty<KbAssertionSource>();
+        }
+
+        var parameterNames = nodeIds.Select((_, index) => $"$id{index}").ToArray();
+        using var command = _database.CreateCommand($"""
+            SELECT NodeId, DocumentId, SourcePath, ContentHash, State, CreatedUtc, SupersededUtc
+            FROM AssertionSources
+            WHERE NodeId IN ({string.Join(", ", parameterNames)});
+            """);
+        var i = 0;
+        foreach (var id in nodeIds)
+        {
+            command.Parameters.AddWithValue(parameterNames[i++], id);
+        }
+
+        var sources = new List<KbAssertionSource>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            sources.Add(new KbAssertionSource(
+                reader.GetInt64(0),
+                reader.IsDBNull(1) ? null : reader.GetInt64(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                DateTimeOffset.Parse(reader.GetString(5)),
+                reader.IsDBNull(6) ? null : DateTimeOffset.Parse(reader.GetString(6))));
+        }
+
+        return sources;
+    }
+
     public async Task<IReadOnlyList<KbNode>> GetNodesForChunksAsync(IReadOnlyCollection<long> chunkIds, CancellationToken cancellationToken = default)
     {
         if (chunkIds.Count == 0)
@@ -247,7 +340,7 @@ public sealed class SqliteGraphStore : IGraphStore
 
     public async Task ClearAsync(CancellationToken cancellationToken = default)
     {
-        foreach (var sql in new[] { "DELETE FROM Edges;", "DELETE FROM NodeMetadata;", "DELETE FROM Nodes;" })
+        foreach (var sql in new[] { "DELETE FROM AssertionSources;", "DELETE FROM Edges;", "DELETE FROM NodeMetadata;", "DELETE FROM Nodes;" })
         {
             using var command = _database.CreateCommand(sql);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

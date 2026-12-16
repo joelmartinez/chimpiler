@@ -79,16 +79,31 @@ relationships using the agent's own reasoning.
 
 ```bash
 chimpiler kb init
-chimpiler kb add ./docs
+chimpiler kb add ./docs/guide.md
+# add only stages the document (invisible). Extract its entities and
+# relationships into a manifest, then assert to complete indexing:
+chimpiler kb assert --doc ./docs/guide.md --assertions ./guide.assertions.json
 chimpiler kb graph-search "how do I generate a dacpac?"
 ```
+
+**Indexing is extraction.** A document is not successfully indexed until its entities and
+relationships have been asserted with exact evidence — stated versus inferred, with confidence
+and alias resolution — in the same process as the `add`, not as a later second pass. The CLI
+enforces this with a staged two-phase flow: `kb add` stages a document invisibly (excluded from
+search, graph-search, entities, stale, conflicts, and changes), and `kb assert` registers the
+extraction manifest atomically — every assertion lands and the document becomes visible, or
+nothing lands and it stays staged with the failure reason recorded. `kb staged` lists what is
+waiting and why; documents from before staged indexing stay visible as legacy and backfill
+through the same assert. See [the kb docs](docs/cli/kb.md#indexing-is-extraction) for the full
+workflow and manifest shape.
 
 **Key Features:**
 - ✅ SQLite is the only database — no server, no Python, no cloud
 - ✅ Local ONNX embedding models, downloaded on first use
 - ✅ Vectors and a lightweight knowledge graph in the same file
 - ✅ Semantic search plus bounded traversal of agent-authored evidence relationships
-- ✅ Agent-ready prompt, entity registration, and evidence-bearing relationship enrichment
+- ✅ Agent-ready prompt and staged indexing-is-extraction: documents stay invisible until
+  their evidence-backed assertions are asserted atomically
 - ✅ Pluggable `IEmbeddingProvider` for future cloud providers
 
 [Learn more about kb →](docs/cli/kb.md)
@@ -106,11 +121,19 @@ dotnet tool install --global Chimpiler --add-source https://api.nuget.org/v3/ind
 Then run:
 chimpiler kb prompt
 
-Follow that output. Use `chimpiler kb search` for direct evidence. Delegate distinct source themes
-to subagents when useful, returning only cited entity/relationship candidates to the orchestrator.
-Register only verified entities and relationships, then use `chimpiler kb graph-search --depth 2`
-to follow those focused evidence links. Depth is relationship hops; inspect each returned `trail:`
-and cited source before treating a `(graph)` result as evidence.
+Follow that output. Indexing is extraction: `kb add` only stages a document invisibly, and it
+is not successfully indexed until its entities and relationships have been asserted with exact
+evidence in the same process. Per document: stage it with `kb add`, extract
+entity/alias/relationship candidates (each classified stated or inferred, with confidence,
+alias resolution, and quoted evidence), write the manifest JSON, assert it with
+`kb assert --doc <id-or-path> --assertions <manifest.json>`, then verify with
+`kb assert --status` / `kb staged` and report proof counts (documents, entities, relationships,
+and any zero-assertion documents with their explicit reason). Delegate distinct source themes
+to subagents for reading and candidate extraction when useful, returning only cited candidates
+to the orchestrator, who serializes all writes. Use `chimpiler kb search` for direct evidence,
+then `chimpiler kb graph-search --depth 2` to follow the asserted evidence links. Depth is
+relationship hops; inspect each returned `trail:` and cited source before treating a `(graph)`
+result as evidence.
 ```
 
 ## Installation

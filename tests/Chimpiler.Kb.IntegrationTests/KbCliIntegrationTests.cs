@@ -21,8 +21,21 @@ public sealed class KbCliIntegrationTests : IDisposable
 
         await RunCliAsync("kb", "models", "install", "default");
         await RunCliAsync("kb", "--db", database, "--model", "default", "init");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "add", corpus, "--pattern", "*.md");
+        var corpusAdd = await RunCliAsync("kb", "--db", database, "--model", "default", "add", corpus, "--pattern", "*.md");
         var batchAdd = await RunCliAsync("kb", "--db", database, "--model", "default", "add", batchCorpus);
+
+        // Staging alone is not indexing: staged documents are invisible to search.
+        Assert.Contains("Not indexed yet", corpusAdd.StandardOutput, StringComparison.Ordinal);
+        var stagedSearch = await RunCliAsync("kb", "--db", database, "--model", "default", "search", "Which celestial body has an icy nucleus and tail?", "--top", "1");
+        Assert.Contains("No results.", stagedSearch.StandardOutput, StringComparison.Ordinal);
+        var staged = await RunCliAsync("kb", "--db", database, "--model", "default", "staged");
+        Assert.Contains("3 staged", staged.StandardOutput, StringComparison.Ordinal);
+
+        await AssertZeroAsync(database, Path.Combine(corpus, "astronomy.md"));
+        await AssertZeroAsync(database, Path.Combine(corpus, "storage.md"));
+        await AssertZeroAsync(database, batchCorpus);
+        var status = await RunCliAsync("kb", "--db", database, "--model", "default", "assert", "--status");
+        Assert.Contains("3 asserted, 0 staged", status.StandardOutput, StringComparison.Ordinal);
 
         var astronomy = await RunCliAsync("kb", "--db", database, "--model", "default", "search", "Which celestial body has an icy nucleus and tail?", "--top", "1");
         var databaseResult = await RunCliAsync("kb", "--db", database, "--model", "default", "search", "What database uses write-ahead logging for crash recovery?", "--top", "1");
@@ -42,6 +55,10 @@ public sealed class KbCliIntegrationTests : IDisposable
         Assert.Contains("subagent", prompt.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("Verify the cited source text and trail", prompt.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("dotnet tool install --global Chimpiler", prompt.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("kb assert --doc", prompt.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("noAssertionsReason", prompt.StandardOutput, StringComparison.Ordinal);
+        Assert.Contains("staged", prompt.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("future design", prompt.StandardOutput, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -58,9 +75,9 @@ public sealed class KbCliIntegrationTests : IDisposable
         var atlas = Path.Combine(corpus, "atlas.md");
         var heliostat = Path.Combine(corpus, "heliostat.md");
         var configuration = Path.Combine(corpus, "configuration.md");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "system:atlas", "--kind", "system", "--surface", "Atlas array", "--source", atlas, "--evidence", "Atlas array");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "system:heliostat", "--kind", "system", "--surface", "heliostat", "--source", heliostat, "--evidence", "heliostat");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "setting:sun-target-bias", "--kind", "setting", "--surface", "sunTargetBias", "--source", configuration, "--evidence", "sunTargetBias");
+        await AssertManifestAsync(database, atlas, EntityManifest("system:atlas", "system", "Atlas array", "Atlas array"));
+        await AssertManifestAsync(database, heliostat, EntityManifest("system:heliostat", "system", "heliostat", "heliostat"));
+        await AssertManifestAsync(database, configuration, EntityManifest("setting:sun-target-bias", "setting", "sunTargetBias", "sunTargetBias"));
         await RunCliAsync("kb", "--db", database, "--model", "default", "relate", "system:atlas", "uses", "system:heliostat", "--source", atlas, "--evidence", "Atlas array");
         await RunCliAsync("kb", "--db", database, "--model", "default", "relate", "system:heliostat", "configured-by", "setting:sun-target-bias", "--source", heliostat, "--evidence", "heliostat");
 
@@ -91,8 +108,10 @@ public sealed class KbCliIntegrationTests : IDisposable
         await RunCliAsync("kb", "--db", database, "--model", "default", "add", Path.Combine(corpus, "ea.md"));
         var bob = Path.Combine(corpus, "bob.md");
         var robert = Path.Combine(corpus, "robert.md");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "person:bob tagart", "--kind", "person", "--surface", "Bob Tagart", "--source", bob, "--evidence", "Bob Tagart");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "person:robert tagart", "--kind", "person", "--surface", "Robert Tagart", "--source", robert, "--evidence", "Robert Tagart");
+        await AssertManifestAsync(database, bob, EntityManifest("person:bob tagart", "person", "Bob Tagart", "Bob Tagart"));
+        await AssertManifestAsync(database, robert, EntityManifest("person:robert tagart", "person", "Robert Tagart", "Robert Tagart"));
+        await AssertZeroAsync(database, Path.Combine(corpus, "electronic-arts.md"));
+        await AssertZeroAsync(database, Path.Combine(corpus, "ea.md"));
         await RunCliAsync("kb", "--db", database, "--model", "default", "relate", "person:bob tagart", "alias-candidate", "person:robert tagart", "--source", bob, "--evidence", "Bob Tagart");
 
         var bobVectorSearch = await RunCliAsync(
@@ -121,8 +140,8 @@ public sealed class KbCliIntegrationTests : IDisposable
         await RunCliAsync("kb", "--db", database, "--model", "default", "add", Path.Combine(corpus, "record.md"));
         var authorization = Path.Combine(corpus, "authorization.md");
         var record = Path.Combine(corpus, "record.md");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "person:bob tagart", "--kind", "person", "--surface", "Bob Tagart", "--source", authorization, "--evidence", "Bob Tagart");
-        await RunCliAsync("kb", "--db", database, "--model", "default", "entity", "organization:electronic arts", "--kind", "organization", "--surface", "Electronic Arts", "--source", record, "--evidence", "Electronic Arts");
+        await AssertManifestAsync(database, authorization, EntityManifest("person:bob tagart", "person", "Bob Tagart", "Bob Tagart"));
+        await AssertManifestAsync(database, record, EntityManifest("organization:electronic arts", "organization", "Electronic Arts", "Electronic Arts"));
         var entities = await RunCliAsync("kb", "--db", database, "--model", "default", "entities");
         var assertion = await RunCliAsync(
             "kb", "--db", database, "--model", "default", "relate",
@@ -144,6 +163,20 @@ public sealed class KbCliIntegrationTests : IDisposable
         Assert.Contains("record.md", graph.StandardOutput, StringComparison.Ordinal);
         Assert.Contains("NorthstarReceipt", graph.StandardOutput, StringComparison.Ordinal);
     }
+
+    private async Task<ProcessResult> AssertManifestAsync(string database, string documentPath, string manifestJson)
+    {
+        var manifestPath = Path.Combine(_directory, $"manifest-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(manifestPath, manifestJson);
+        return await RunCliAsync("kb", "--db", database, "--model", "default", "assert", "--doc", documentPath, "--assertions", manifestPath);
+    }
+
+    private Task<ProcessResult> AssertZeroAsync(string database, string documentPath) =>
+        AssertManifestAsync(database, documentPath,
+            """{"entities":[],"relationships":[],"noAssertionsReason":"integration fixture asserted with no extracted assertions"}""");
+
+    private static string EntityManifest(string key, string kind, string surface, string evidence) =>
+        $$"""{"entities":[{"key":"{{key}}","kind":"{{kind}}","surface":"{{surface}}","evidence":"{{evidence}}","assertionType":"stated","confidence":0.95}],"relationships":[]}""";
 
     public void Dispose()
     {

@@ -20,16 +20,20 @@ public sealed class SqliteVectorStore : IVectorStore
     public Task ExecuteInTransactionAsync(Func<Task> work, CancellationToken cancellationToken = default) =>
         _database.ExecuteInTransactionAsync(work, cancellationToken);
 
-    public async Task<long> UpsertDocumentAsync(string sourcePath, string title, string contentHash, string contentType, CancellationToken cancellationToken = default)
+    public async Task<long> UpsertDocumentAsync(string sourcePath, string title, string contentHash, string contentType, string state, string? stagedReason, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand("""
-            INSERT INTO Documents (SourcePath, Title, ContentHash, ContentType, UpdatedUtc)
-            VALUES ($path, $title, $hash, $type, $utc)
+            INSERT INTO Documents (SourcePath, Title, ContentHash, ContentType, UpdatedUtc, State, StagedReason)
+            VALUES ($path, $title, $hash, $type, $utc, $state, $reason)
             ON CONFLICT(SourcePath) DO UPDATE SET
                 Title = excluded.Title,
                 ContentHash = excluded.ContentHash,
                 ContentType = excluded.ContentType,
-                UpdatedUtc = excluded.UpdatedUtc
+                UpdatedUtc = excluded.UpdatedUtc,
+                State = excluded.State,
+                StagedReason = excluded.StagedReason,
+                AssertedUtc = CASE WHEN excluded.State = 'staged' THEN NULL ELSE Documents.AssertedUtc END,
+                NoAssertionsReason = CASE WHEN excluded.State = 'staged' THEN NULL ELSE Documents.NoAssertionsReason END
             RETURNING Id;
             """);
         command.Parameters.AddWithValue("$path", sourcePath);
@@ -37,16 +41,31 @@ public sealed class SqliteVectorStore : IVectorStore
         command.Parameters.AddWithValue("$hash", contentHash);
         command.Parameters.AddWithValue("$type", contentType);
         command.Parameters.AddWithValue("$utc", DateTimeOffset.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue("$state", state);
+        command.Parameters.AddWithValue("$reason", (object?)stagedReason ?? DBNull.Value);
 
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return Convert.ToInt64(result);
     }
 
+    private const string DocumentColumns =
+        "Id, SourcePath, Title, ContentHash, ContentType, UpdatedUtc, State, StagedReason, AssertedUtc, NoAssertionsReason";
+
     public async Task<KbDocument?> GetDocumentAsync(string sourcePath, CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand(
-            "SELECT Id, SourcePath, Title, ContentHash, ContentType, UpdatedUtc FROM Documents WHERE SourcePath = $path;");
+            $"SELECT {DocumentColumns} FROM Documents WHERE SourcePath = $path;");
         command.Parameters.AddWithValue("$path", sourcePath);
+
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadDocument(reader) : null;
+    }
+
+    public async Task<KbDocument?> GetDocumentByIdAsync(long documentId, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand(
+            $"SELECT {DocumentColumns} FROM Documents WHERE Id = $id;");
+        command.Parameters.AddWithValue("$id", documentId);
 
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadDocument(reader) : null;
@@ -55,7 +74,7 @@ public sealed class SqliteVectorStore : IVectorStore
     public async Task<IReadOnlyList<KbDocument>> ListDocumentsAsync(CancellationToken cancellationToken = default)
     {
         using var command = _database.CreateCommand(
-            "SELECT Id, SourcePath, Title, ContentHash, ContentType, UpdatedUtc FROM Documents ORDER BY SourcePath;");
+            $"SELECT {DocumentColumns} FROM Documents ORDER BY SourcePath;");
 
         var documents = new List<KbDocument>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -65,6 +84,28 @@ public sealed class SqliteVectorStore : IVectorStore
         }
 
         return documents;
+    }
+
+    public async Task MarkDocumentAssertedAsync(long documentId, DateTimeOffset assertedUtc, string? noAssertionsReason, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand("""
+            UPDATE Documents
+            SET State = 'asserted', StagedReason = NULL, AssertedUtc = $utc, NoAssertionsReason = $reason
+            WHERE Id = $id;
+            """);
+        command.Parameters.AddWithValue("$id", documentId);
+        command.Parameters.AddWithValue("$utc", assertedUtc.ToString("O"));
+        command.Parameters.AddWithValue("$reason", (object?)noAssertionsReason ?? DBNull.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task SetStagedReasonAsync(long documentId, string reason, CancellationToken cancellationToken = default)
+    {
+        using var command = _database.CreateCommand(
+            "UPDATE Documents SET StagedReason = $reason WHERE Id = $id;");
+        command.Parameters.AddWithValue("$id", documentId);
+        command.Parameters.AddWithValue("$reason", reason);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task RemoveDocumentAsync(string sourcePath, CancellationToken cancellationToken = default)
@@ -154,7 +195,7 @@ public sealed class SqliteVectorStore : IVectorStore
             FROM Embeddings e
             JOIN Chunks c ON c.Id = e.ChunkId
             JOIN Documents d ON d.Id = c.DocumentId
-            WHERE e.Dimension = $dim AND e.Provider = $provider;
+            WHERE e.Dimension = $dim AND e.Provider = $provider AND d.State != 'staged';
             """);
         command.Parameters.AddWithValue("$dim", queryEmbedding.Length);
         command.Parameters.AddWithValue("$provider", providerName);
@@ -196,7 +237,7 @@ public sealed class SqliteVectorStore : IVectorStore
             SELECT c.Id, c.DocumentId, d.SourcePath, c.Text, c.Heading, d.UpdatedUtc
             FROM Chunks c
             JOIN Documents d ON d.Id = c.DocumentId
-            WHERE c.Id IN ({string.Join(", ", parameterNames)});
+            WHERE c.Id IN ({string.Join(", ", parameterNames)}) AND d.State != 'staged';
             """);
 
         var i = 0;
@@ -259,5 +300,9 @@ public sealed class SqliteVectorStore : IVectorStore
         reader.GetString(2),
         reader.GetString(3),
         reader.GetString(4),
-        DateTimeOffset.Parse(reader.GetString(5)));
+        DateTimeOffset.Parse(reader.GetString(5)),
+        reader.IsDBNull(6) ? KbDocumentStates.Legacy : reader.GetString(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7),
+        reader.IsDBNull(8) ? null : DateTimeOffset.Parse(reader.GetString(8)),
+        reader.IsDBNull(9) ? null : reader.GetString(9));
 }

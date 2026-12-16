@@ -28,6 +28,20 @@ public interface IGraphStore
 
     Task<IReadOnlyDictionary<string, string>> GetNodeMetadataAsync(long nodeId, CancellationToken cancellationToken = default);
 
+    Task DeleteNodeMetadataAsync(long nodeId, string key, CancellationToken cancellationToken = default);
+
+    /// <summary>Records (or revives) a live provenance row linking an assertion node to the document version that asserted it.</summary>
+    Task RecordAssertionSourceAsync(long nodeId, long documentId, string sourcePath, string contentHash, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Marks every live assertion source from a document superseded and returns the
+    /// affected assertion node ids, so the caller can withdraw assertions left
+    /// with no live source.
+    /// </summary>
+    Task<IReadOnlyList<long>> SupersedeAssertionSourcesForDocumentAsync(long documentId, DateTimeOffset supersededUtc, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<KbAssertionSource>> GetAssertionSourcesAsync(IReadOnlyCollection<long> nodeIds, CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<KbNode>> GetNodesForChunksAsync(IReadOnlyCollection<long> chunkIds, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<KbNode>> GetNodesAsync(IReadOnlyCollection<long> nodeIds, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<KbEdge>> GetEdgesForNodesAsync(IReadOnlyCollection<long> nodeIds, CancellationToken cancellationToken = default);

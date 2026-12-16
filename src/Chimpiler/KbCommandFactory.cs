@@ -1,4 +1,5 @@
 using System.CommandLine;
+using System.Text.Json;
 using Chimpiler.Kb;
 using Chimpiler.Kb.Abstractions;
 using Chimpiler.Kb.Embeddings;
@@ -30,6 +31,8 @@ internal static class KbCommandFactory
 
         kbCommand.AddCommand(CreateInit(dbOption, modelOption));
         kbCommand.AddCommand(CreateAdd(dbOption, modelOption));
+        kbCommand.AddCommand(CreateStaged(dbOption, modelOption));
+        kbCommand.AddCommand(CreateAssert(dbOption, modelOption));
         kbCommand.AddCommand(CreateRemove(dbOption, modelOption));
         kbCommand.AddCommand(CreateList(dbOption, modelOption));
         kbCommand.AddCommand(CreateEntities(dbOption, modelOption));
@@ -65,11 +68,11 @@ internal static class KbCommandFactory
 
     private static Command CreateAdd(Option<string> dbOption, Option<string?> modelOption)
     {
-        var command = new Command("add", "Add or update a file or directory in the knowledge base");
-        var pathArg = new Argument<string>("path", "File or directory to index");
+        var command = new Command("add", "Stage a file or directory: chunk and embed it, invisible until extraction is asserted");
+        var pathArg = new Argument<string>("path", "File or directory to stage");
         var patternOption = new Option<string>(
             name: "--pattern",
-            description: "Glob pattern used when indexing a directory",
+            description: "Glob pattern used when staging a directory",
             getDefaultValue: () => "*.*");
         var maxTokensOption = new Option<int>(
             name: "--max-tokens",
@@ -105,17 +108,233 @@ internal static class KbCommandFactory
                     ? Directory.GetFiles(path, pattern, SearchOption.AllDirectories)
                     : new[] { path };
 
-                var totalChunks = 0;
+                var staged = 0;
                 foreach (var file in files)
                 {
-                    totalChunks += await kb.AddDocumentAsync(file, chunking);
+                    var result = await kb.StageDocumentAsync(file, chunking);
+                    var document = result.Document;
+                    switch (result.Outcome)
+                    {
+                        case "unchanged-asserted":
+                            Console.WriteLine($"Already indexed (asserted) document {document.Id}: {document.SourcePath} ({result.ChunkCount} chunk(s)); unchanged, no-op.");
+                            break;
+                        case "unchanged-staged":
+                            staged++;
+                            Console.WriteLine($"Already staged document {document.Id}: {document.SourcePath} ({result.ChunkCount} chunk(s)); unchanged and still not indexed.");
+                            Console.WriteLine($"  Extract its assertions, then run: chimpiler kb assert --doc {document.Id} --assertions <manifest.json>");
+                            break;
+                        case "unchanged-legacy":
+                            Console.WriteLine($"Legacy document {document.Id}: {document.SourcePath} ({result.ChunkCount} chunk(s)); unchanged and visible, but not asserted.");
+                            Console.WriteLine($"  Backfill extraction with: chimpiler kb assert --doc {document.Id} --assertions <manifest.json>");
+                            break;
+                        default:
+                            staged++;
+                            Console.WriteLine($"Staged document {document.Id}: {document.SourcePath} ({result.ChunkCount} chunk(s)). Not indexed yet.");
+                            Console.WriteLine($"  Extract its entities and relationships, then run: chimpiler kb assert --doc {document.Id} --assertions <manifest.json>");
+                            break;
+                    }
                 }
 
-                Console.WriteLine($"Indexed {files.Length} document(s) into {totalChunks} chunk(s).");
+                if (files.Length > 1)
+                {
+                    Console.WriteLine(staged > 0
+                        ? $"{staged} of {files.Length} document(s) staged and awaiting assertion; indexing is not complete until each is asserted. See 'chimpiler kb staged'."
+                        : $"{files.Length} document(s) processed; none awaiting assertion.");
+                }
             });
         });
 
         return command;
+    }
+
+    private static Command CreateStaged(Option<string> dbOption, Option<string?> modelOption)
+    {
+        var command = new Command("staged", "List staged documents awaiting extraction assertion, with reason and age");
+        command.SetHandler(async (string db, string? model) =>
+        {
+            await RunAsync(db, model, async kb =>
+            {
+                await kb.InitializeAsync();
+                var status = await kb.GetIndexingStatusAsync();
+                var staged = await kb.ListStagedDocumentsAsync();
+                Console.WriteLine(
+                    $"Documents: {status.AssertedCount} asserted, {status.StagedCount} staged, {status.LegacyCount} legacy awaiting backfill.");
+                if (staged.Count == 0)
+                {
+                    Console.WriteLine("No staged documents.");
+                    return;
+                }
+
+                foreach (var document in staged)
+                {
+                    Console.WriteLine(
+                        $"document {document.Id}  staged {FormatAge(document.UpdatedUtc)} ago  {document.SourcePath}");
+                    if (!string.IsNullOrWhiteSpace(document.StagedReason))
+                    {
+                        Console.WriteLine($"  reason: {document.StagedReason}");
+                    }
+
+                    Console.WriteLine($"  assert: chimpiler kb assert --doc {document.Id} --assertions <manifest.json>");
+                }
+            }, allowEmbeddingMismatch: true, readOnly: true);
+        }, dbOption, modelOption);
+        return command;
+    }
+
+    private static Command CreateAssert(Option<string> dbOption, Option<string?> modelOption)
+    {
+        var command = new Command("assert", "Assert a staged or legacy document's extraction manifest, completing its indexing atomically");
+        var docOption = new Option<string?>("--doc", "Document id or source path to assert (from 'kb add', 'kb staged', or 'kb list')");
+        var assertionsOption = new Option<string?>("--assertions", "Path to the extraction manifest JSON file");
+        var statusOption = new Option<bool>("--status", "Show indexing progress counts instead of asserting");
+        command.AddOption(docOption);
+        command.AddOption(assertionsOption);
+        command.AddOption(statusOption);
+
+        command.SetHandler(async (context) =>
+        {
+            var db = context.ParseResult.GetValueForOption(dbOption)!;
+            var model = context.ParseResult.GetValueForOption(modelOption);
+            var doc = context.ParseResult.GetValueForOption(docOption);
+            var assertionsPath = context.ParseResult.GetValueForOption(assertionsOption);
+            var status = context.ParseResult.GetValueForOption(statusOption);
+
+            await RunAsync(db, model, async kb =>
+            {
+                await kb.InitializeAsync();
+                if (status)
+                {
+                    var counts = await kb.GetIndexingStatusAsync();
+                    Console.WriteLine(
+                        $"Indexing status: {counts.AssertedCount} asserted, {counts.StagedCount} staged awaiting assertion, " +
+                        $"{counts.LegacyCount} legacy awaiting backfill, {counts.TotalCount} total.");
+                    if (counts.StagedCount > 0)
+                    {
+                        Console.WriteLine("Run 'chimpiler kb staged' for the staged documents and their reasons.");
+                    }
+
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(doc) || string.IsNullOrWhiteSpace(assertionsPath))
+                {
+                    throw new InvalidOperationException(
+                        "Usage: chimpiler kb assert --doc <id-or-source-path> --assertions <manifest.json>  (or --status for progress counts)");
+                }
+
+                var manifest = ReadManifest(assertionsPath);
+                var result = await kb.AssertDocumentAsync(doc, manifest);
+                if (result.NoAssertionsReason is not null)
+                {
+                    Console.WriteLine(
+                        $"Asserted document {result.Document.Id}: {result.Document.SourcePath} with zero assertions " +
+                        $"(reason: {result.NoAssertionsReason}). Indexing complete.");
+                }
+                else
+                {
+                    Console.WriteLine(
+                        $"Asserted document {result.Document.Id}: {result.Document.SourcePath} — " +
+                        $"{result.EntityCount} entit(ies), {result.RelationshipCount} relationship(s). Indexing complete.");
+                }
+
+                Console.WriteLine("Verify with 'chimpiler kb list', 'chimpiler kb entities', and a search or graph-search spot-check.");
+            }, allowEmbeddingMismatch: true);
+        });
+        return command;
+    }
+
+    private sealed class ManifestDto
+    {
+        public List<ManifestEntityDto>? Entities { get; set; }
+        public List<ManifestRelationshipDto>? Relationships { get; set; }
+        public string? NoAssertionsReason { get; set; }
+    }
+
+    private sealed class ManifestEntityDto
+    {
+        public string? Key { get; set; }
+        public string? Kind { get; set; }
+        public string? Surface { get; set; }
+        public string? Evidence { get; set; }
+        public string? AssertionType { get; set; }
+        public double? Confidence { get; set; }
+    }
+
+    private sealed class ManifestRelationshipDto
+    {
+        public string? Subject { get; set; }
+        public string? Predicate { get; set; }
+        public string? Object { get; set; }
+        public string? Evidence { get; set; }
+        public string? AssertionType { get; set; }
+        public double? Confidence { get; set; }
+    }
+
+    private static KbAssertionManifest ReadManifest(string assertionsPath)
+    {
+        if (!File.Exists(assertionsPath))
+        {
+            throw new FileNotFoundException($"Assertions manifest not found: {assertionsPath}", assertionsPath);
+        }
+
+        ManifestDto? dto;
+        try
+        {
+            dto = JsonSerializer.Deserialize<ManifestDto>(
+                File.ReadAllText(assertionsPath),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException($"Assertions manifest '{assertionsPath}' is not valid JSON: {ex.Message}", ex);
+        }
+
+        if (dto is null)
+        {
+            throw new InvalidOperationException($"Assertions manifest '{assertionsPath}' is empty.");
+        }
+
+        return new KbAssertionManifest(
+            (dto.Entities ?? new List<ManifestEntityDto>())
+                .Select(entity => new KbManifestEntity(
+                    entity.Key ?? string.Empty,
+                    entity.Kind ?? string.Empty,
+                    entity.Surface ?? string.Empty,
+                    entity.Evidence ?? string.Empty,
+                    entity.AssertionType,
+                    entity.Confidence))
+                .ToList(),
+            (dto.Relationships ?? new List<ManifestRelationshipDto>())
+                .Select(relationship => new KbManifestRelationship(
+                    relationship.Subject ?? string.Empty,
+                    relationship.Predicate ?? string.Empty,
+                    relationship.Object ?? string.Empty,
+                    relationship.Evidence ?? string.Empty,
+                    relationship.AssertionType,
+                    relationship.Confidence))
+                .ToList(),
+            dto.NoAssertionsReason);
+    }
+
+    private static string FormatAge(DateTimeOffset sinceUtc)
+    {
+        var age = DateTimeOffset.UtcNow - sinceUtc;
+        if (age < TimeSpan.FromMinutes(1))
+        {
+            return "under a minute";
+        }
+
+        if (age < TimeSpan.FromHours(1))
+        {
+            return $"{(int)age.TotalMinutes} minute(s)";
+        }
+
+        if (age < TimeSpan.FromDays(1))
+        {
+            return $"{age.TotalHours:F1} hour(s)";
+        }
+
+        return $"{age.TotalDays:F1} day(s)";
     }
 
     private static Command CreateRemove(Option<string> dbOption, Option<string?> modelOption)
@@ -131,7 +350,7 @@ internal static class KbCommandFactory
                 await kb.InitializeAsync();
                 await kb.RemoveDocumentAsync(path);
                 Console.WriteLine($"Removed {Path.GetFullPath(path)}");
-            });
+            }, allowEmbeddingMismatch: true);
         }, dbOption, modelOption, pathArg);
 
         return command;
@@ -139,7 +358,7 @@ internal static class KbCommandFactory
 
     private static Command CreateList(Option<string> dbOption, Option<string?> modelOption)
     {
-        var command = new Command("list", "List documents in the knowledge base");
+        var command = new Command("list", "List documents in the knowledge base, with lifecycle state");
         command.SetHandler(async (string db, string? model) =>
         {
             await RunAsync(db, model, async kb =>
@@ -148,15 +367,22 @@ internal static class KbCommandFactory
                 var documents = await kb.ListDocumentsAsync();
                 if (documents.Count == 0)
                 {
-                    Console.WriteLine("No documents indexed.");
+                    Console.WriteLine("No documents in the knowledge base.");
                     return;
                 }
 
                 foreach (var document in documents)
                 {
-                    Console.WriteLine($"{document.SourcePath}  [{document.ContentType}]  updated {document.UpdatedUtc:u}");
+                    var stateDetail = document.State switch
+                    {
+                        KbDocumentStates.Asserted => $"asserted {document.AssertedUtc:u}",
+                        KbDocumentStates.Staged => $"staged: {document.StagedReason}",
+                        _ => "legacy, awaiting backfill assertion"
+                    };
+                    Console.WriteLine(
+                        $"document {document.Id}  [{document.State}]  {document.SourcePath}  [{document.ContentType}]  updated {document.UpdatedUtc:u}  {stateDetail}");
                 }
-            }, readOnly: true);
+            }, allowEmbeddingMismatch: true, readOnly: true);
         }, dbOption, modelOption);
 
         return command;
@@ -166,7 +392,7 @@ internal static class KbCommandFactory
     {
         var command = graph
             ? new Command("graph-search", "Semantic search followed by knowledge-graph expansion")
-            : new Command("search", "Semantic vector search over indexed chunks");
+            : new Command("search", "Semantic vector search over asserted and legacy chunks (staged documents are excluded)");
 
         var queryArg = new Argument<string>("query", "Query text");
         var topOption = new Option<int>(name: "--top", description: "Number of results", getDefaultValue: () => 5);
@@ -267,7 +493,7 @@ internal static class KbCommandFactory
                         Console.WriteLine($"    source: {assertion.SourcePath}");
                     }
                 }
-            });
+            }, allowEmbeddingMismatch: true);
         });
 
         return command;
@@ -307,7 +533,7 @@ internal static class KbCommandFactory
                         Console.WriteLine($"[{change.Kind}] {change.ChangedUtc:u}  node {assertion.NodeId}  {DescribeAssertion(assertion)}");
                     }
                 }
-            });
+            }, allowEmbeddingMismatch: true);
         });
 
         return command;
@@ -334,7 +560,7 @@ internal static class KbCommandFactory
                     Console.WriteLine($"  node {conflict.First.NodeId}  -> {conflict.First.ObjectKey}  asserted {conflict.First.AssertedUtc:u}");
                     Console.WriteLine($"  node {conflict.Second.NodeId}  -> {conflict.Second.ObjectKey}  asserted {conflict.Second.AssertedUtc:u}");
                 }
-            });
+            }, allowEmbeddingMismatch: true);
         }, dbOption, modelOption);
 
         return command;
@@ -380,7 +606,7 @@ internal static class KbCommandFactory
 
     private static Command CreateEntities(Option<string> dbOption, Option<string?> modelOption)
     {
-        var command = new Command("entities", "List entity keys available for graph retrieval and enrichment");
+        var command = new Command("entities", "List live entity keys available for graph retrieval and enrichment");
         command.SetHandler(async (string db, string? model) =>
         {
             await RunAsync(db, model, async kb =>
@@ -389,7 +615,7 @@ internal static class KbCommandFactory
                 var entities = await kb.ListEntitiesAsync();
                 if (entities.Count == 0)
                 {
-                    Console.WriteLine("No entities indexed.");
+                    Console.WriteLine("No live entities.");
                     return;
                 }
 
@@ -397,18 +623,18 @@ internal static class KbCommandFactory
                 {
                     Console.WriteLine($"{entity.Key}  [{entity.Kind}]  {entity.Surface}");
                 }
-            }, readOnly: true);
+            }, allowEmbeddingMismatch: true, readOnly: true);
         }, dbOption, modelOption);
         return command;
     }
 
     private static Command CreateEntity(Option<string> dbOption, Option<string?> modelOption)
     {
-        var command = new Command("entity", "Register an agent-verified entity mention from an indexed source");
+        var command = new Command("entity", "Enrichment: register an agent-verified entity mention from an asserted or legacy source (staged intake uses kb assert)");
         var keyArg = new Argument<string>("key", "Stable entity key, such as 'person:bob tagart' or 'concept:root cause culture'");
         var kindOption = new Option<string>("--kind", "Entity type, such as person, organization, or concept") { IsRequired = true };
         var surfaceOption = new Option<string>("--surface", "Exact entity text in the source") { IsRequired = true };
-        var sourceOption = new Option<string>("--source", "Indexed source path containing the evidence") { IsRequired = true };
+        var sourceOption = new Option<string>("--source", "Asserted or legacy source path containing the evidence") { IsRequired = true };
         var evidenceOption = new Option<string>("--evidence", "Exact source text supporting the entity") { IsRequired = true };
         command.AddArgument(keyArg);
         command.AddOption(kindOption);
@@ -423,19 +649,19 @@ internal static class KbCommandFactory
                 await kb.InitializeAsync();
                 await kb.RegisterEntityAsync(new KbEntityMention(kind, surface, key), evidence, source);
                 Console.WriteLine($"Registered '{key}' from {Path.GetFullPath(source)}.");
-            });
+            }, allowEmbeddingMismatch: true);
         }, dbOption, modelOption, keyArg, kindOption, surfaceOption, sourceOption, evidenceOption);
         return command;
     }
 
     private static Command CreateRelate(Option<string> dbOption, Option<string?> modelOption)
     {
-        var command = new Command("relate", "Add an agent-confirmed relationship between registered entity keys");
+        var command = new Command("relate", "Enrichment: add an agent-confirmed relationship between live entity keys (staged intake uses kb assert)");
         var subjectArg = new Argument<string>("subject", "Subject entity key from `kb entities`");
         var predicateArg = new Argument<string>("predicate", "Normalized relationship verb, such as 'authorized'");
         var objectArg = new Argument<string>("object", "Object entity key from `kb entities`");
         var evidenceOption = new Option<string>("--evidence", "Source evidence supporting the relationship") { IsRequired = true };
-        var sourceOption = new Option<string>("--source", "Indexed source path containing the evidence") { IsRequired = true };
+        var sourceOption = new Option<string>("--source", "Asserted or legacy source path containing the evidence") { IsRequired = true };
         var confidenceOption = new Option<double>("--confidence", () => 0.9, "Confidence from 0 through 1");
         command.AddArgument(subjectArg);
         command.AddArgument(predicateArg);
@@ -458,14 +684,14 @@ internal static class KbCommandFactory
                     confidence,
                     "agent-asserted"));
                 Console.WriteLine($"Added '{predicate}' relationship from {subject} to {target}.");
-            });
+            }, allowEmbeddingMismatch: true);
         }, dbOption, modelOption, subjectArg, predicateArg, objectArg, evidenceOption, sourceOption, confidenceOption);
         return command;
     }
 
     private static Command CreateRebuild(Option<string> dbOption, Option<string?> modelOption)
     {
-        var command = new Command("rebuild", "Re-chunk and re-embed every indexed document");
+        var command = new Command("rebuild", "Re-chunk and re-embed every document, preserving state and assertions for unchanged content");
         command.SetHandler(async (string db, string? model) =>
         {
             await RunAsync(db, model, async kb =>
@@ -473,6 +699,12 @@ internal static class KbCommandFactory
                 await kb.InitializeAsync();
                 var chunks = await kb.RebuildAsync();
                 Console.WriteLine($"Rebuilt {chunks} chunk(s).");
+                var status = await kb.GetIndexingStatusAsync();
+                if (status.StagedCount > 0)
+                {
+                    Console.WriteLine(
+                        $"{status.StagedCount} document(s) are staged awaiting assertion (changed content re-stages). Run 'chimpiler kb staged'.");
+                }
             }, allowEmbeddingMismatch: true);
         }, dbOption, modelOption);
 
@@ -489,7 +721,7 @@ internal static class KbCommandFactory
                 await kb.InitializeAsync();
                 await kb.OptimizeAsync();
                 Console.WriteLine("Optimized.");
-            });
+            }, allowEmbeddingMismatch: true);
         }, dbOption, modelOption);
 
         return command;
@@ -566,30 +798,37 @@ internal static class KbCommandFactory
 
             Setup:
             - `chimpiler kb init`
-            - `chimpiler kb add <file-or-directory> --pattern "*.md"`
-            - `chimpiler kb list`
+
+            Indexing is extraction (success criterion, enforced by staged assert):
+            - A document is not successfully indexed until its entities and relationships have been asserted with exact evidence. `chimpiler kb add <file>` only stages it: chunks and embeddings are stored, the document is invisible to search, graph-search, entities, stale, conflicts, and changes, and the output prints the staged document id. Never report a document or corpus as indexed on the `add` exit code or chunk count alone.
+            - Workflow, per document, in the same process and session: (1) stage with `chimpiler kb add <file>`, (2) extract entity, alias, and relationship candidates from the document, (3) write a manifest JSON and assert it with `chimpiler kb assert --doc <id-or-source-path> --assertions <manifest.json>`, (4) verify counts and report proof. The assert is atomic: every assertion registers and the document becomes visible, or nothing registers and the document stays staged with the failure reason recorded. Prefer one document at a time; a directory `add` stages every file and each one still owes its own assert.
+            - Manifest shape: {"entities":[{"key":"person:bob tagart","kind":"person","surface":"Bob Tagart","evidence":"Bob Tagart authorized Electronic Arts.","assertionType":"stated","confidence":0.95}],"relationships":[{"subject":"person:bob tagart","predicate":"authorized","object":"organization:electronic arts","evidence":"Bob Tagart authorized Electronic Arts.","assertionType":"stated","confidence":0.95}]}. Relationship endpoints must be entities in the same manifest or already-registered live entities (see `chimpiler kb entities`).
+            - For each candidate, record exact evidence (quoted source text from that document), whether it is stated or inferred, a confidence, and how aliases resolve. Stated means the source says it; inferred means the source supports a conclusion it does not state, and inferred confidence is capped at 0.7. Never present an inferred fact as stated. Resolve an alias to an existing stable key only when evidence proves it is the same entity; otherwise register a separate key and assert an `alias-candidate` relationship whose confidence reflects the uncertainty. A key or surface that collides with an existing entity after normalization is rejected with the existing key as a suggestion; use that key or clearly disambiguate, never register a silent duplicate.
+            - KB indexes chunks and local embeddings; it does not infer entities, aliases, or relationships from prose. That judgment is yours, over the source text.
+            - Assert sequentially: one writer at a time against a database. Parallel reading and candidate extraction by subagents is fine, but the orchestrator serializes the `add` and `assert` writes.
+            - Evidence may omit Markdown link URLs; KB matches verbatim or normalized Markdown text in that document's chunks and prints candidate excerpts if it cannot match. Fix the manifest and re-run the same assert; the document stays staged until an assert succeeds.
+            - A zero-assertion document is allowed only when it genuinely contains no extractable entity or relationship, and only with an explicit reason: {"entities":[],"relationships":[],"noAssertionsReason":"..."}. A long, complex, or ambiguous document is not a zero-assertion document; if you are unsure, indexing is incomplete and the document stays staged.
+            - Verify before claiming success: run `chimpiler kb assert --status` and `chimpiler kb staged`, reconcile documents staged against asserted and rejected (with reasons), check `chimpiler kb entities`, and spot-check `search` or `graph-search` where relationships were asserted. Report the proof counts: documents, entities asserted, relationships asserted, and any zero-assertion documents with their reasons.
+            - Staged recovery: `chimpiler kb staged` lists every staged document with its reason and age, including the last assert failure. Nothing staged is visible or lost; finish its extraction and assert it, or report indexing incomplete naming what is missing.
+            - Changed documents: re-adding a changed file re-stages it, withdraws the prior version's assertions (an entity asserted by another document stays live through that source), and hides it until re-asserted against the new content. Re-adding an unchanged asserted document is a no-op success.
+            - Legacy documents predate staged indexing: they stay visible, and `chimpiler kb list` marks them legacy. Backfill each one with the same assert manifest (no re-embedding when unchanged) until `chimpiler kb assert --status` shows zero legacy.
+            - `chimpiler kb entity` and `chimpiler kb relate` remain for enrichment of already-asserted or legacy documents. They are not intake: registering against a staged document is rejected, and intake success requires the assert path.
+            - Do not add speculative or uncited facts. The graph is an agent-maintained evidence index, not an automatic truth extractor.
 
             Retrieval:
-            - Use `chimpiler kb search "<question>" --top 5` for direct semantic retrieval.
+            - Use `chimpiler kb search "<question>" --top 5` for direct semantic retrieval over asserted and legacy documents; staged documents never appear.
             - Read the cited source chunks before making connections. For broad questions, delegate one focused source/theme to each subagent, then return only evidence, entity candidates, and relationships to the orchestrator.
-            - Use `chimpiler kb graph-search "<question>" --top 3 --depth 2` only after you have added relevant evidence-backed graph facts. Depth means relationship hops: one hop reaches one connected source; two hops bridges a shared concept. It traverses agent-authored evidence edges, not document structure.
+            - Use `chimpiler kb graph-search "<question>" --top 3 --depth 2` only after you have asserted relevant evidence-backed graph facts. Depth means relationship hops: one hop reaches one connected source; two hops bridges a shared concept. It traverses agent-authored evidence edges, not document structure, and never through staged or withdrawn assertions.
             - Results marked `(graph)` include a `trail:` of entities and predicates. Verify the cited source text and trail before making a claim.
-
-            Entity graph:
-            - KB indexes chunks and local embeddings; it does not infer entities, aliases, or relationships from prose. Use your reasoning over cited chunks to decide what is worth adding.
-            - Register every entity with exact source evidence: `chimpiler kb entity <key> --kind <type> --surface "<exact text>" --source <path> --evidence "<quoted source>"`. Evidence may omit Markdown link URLs; KB stores the matching canonical source excerpt and prints candidate excerpts if it cannot match.
-            - Model ambiguous aliases explicitly as evidence-backed relationships instead of assuming identity.
-            - Use `chimpiler kb entities` to inspect registered keys. Add verified relationships with `chimpiler kb relate <subject-key> <predicate> <object-key> --source <path> --evidence "<quoted source>"`.
-            - Do not add speculative or uncited facts. The graph is an agent-maintained evidence index, not an automatic truth extractor.
 
             Freshness:
             - Search results carry a `freshness:` line when the hit rests on assertions: when the oldest assertion behind the hit was asserted and last verified, and when its document was updated. A backfilled asserted time is an estimate from before assertion stamping existed, not a true assertion time.
             - Hits resting only on superseded assertions are excluded by default; a hit shown with a superseded note was explicitly opted in.
-            - Use `chimpiler kb stale --days 30` to list assertions due for re-verification, `chimpiler kb changes --since <ISO timestamp>` to follow what changed since a watermark instead of re-scanning, and `chimpiler kb conflicts` to list live assertions that disagree on the same subject and predicate.
+            - Use `chimpiler kb stale --days 30` to list live assertions due for re-verification, `chimpiler kb changes --since <ISO timestamp>` to follow what changed since a watermark instead of re-scanning, and `chimpiler kb conflicts` to list live assertions that disagree on the same subject and predicate.
 
             Models:
             - `chimpiler kb models install default` installs the local embedding model.
-            - Add `--model default` to `init`, `add`, `search`, and `graph-search` for semantic ONNX embeddings; omit it for the offline hash fallback.
+            - Add `--model default` to `init`, `add`, `assert`, `search`, and `graph-search` for semantic ONNX embeddings; omit it for the offline hash fallback.
             """));
         return command;
     }

@@ -53,6 +53,20 @@ public class KbTests : IDisposable
         return path;
     }
 
+    /// <summary>Stages a document and completes indexing with an explicit zero-assertion manifest.</summary>
+    private static async Task AssertZeroAsync(IKnowledgeBase kb, string path)
+    {
+        await kb.AssertDocumentAsync(path, KbAssertionManifest.Empty("test fixture: no assertions extracted"));
+    }
+
+    /// <summary>Stages and asserts a document so it is visible, returning the staged chunk count.</summary>
+    private static async Task<int> AddAssertedAsync(IKnowledgeBase kb, string path)
+    {
+        var chunks = await kb.AddDocumentAsync(path);
+        await AssertZeroAsync(kb, path);
+        return chunks;
+    }
+
     [Fact]
     public void Schema_CreatesAllTables_AndRecordsMigrations()
     {
@@ -66,7 +80,7 @@ public class KbTests : IDisposable
             tables.Add(reader.GetString(0));
         }
 
-        foreach (var expected in new[] { "Documents", "Chunks", "Embeddings", "Nodes", "Edges", "NodeMetadata", "Settings", "MigrationHistory" })
+        foreach (var expected in new[] { "Documents", "Chunks", "Embeddings", "Nodes", "Edges", "NodeMetadata", "Settings", "MigrationHistory", "AssertionSources" })
         {
             Assert.Contains(expected, tables);
         }
@@ -223,8 +237,8 @@ public class KbTests : IDisposable
         var kb = CreateKnowledgeBase(database);
         await kb.InitializeAsync();
 
-        await kb.AddDocumentAsync(WriteFile("cats.txt", "cats purr and knead blankets"));
-        await kb.AddDocumentAsync(WriteFile("db.txt", "sqlite stores vectors as blobs"));
+        await AddAssertedAsync(kb, WriteFile("cats.txt", "cats purr and knead blankets"));
+        await AddAssertedAsync(kb, WriteFile("db.txt", "sqlite stores vectors as blobs"));
 
         var results = await kb.SearchAsync("sqlite vectors blobs", topK: 2);
 
@@ -240,7 +254,7 @@ public class KbTests : IDisposable
         var kb = CreateKnowledgeBase(database);
         await kb.InitializeAsync();
 
-        await kb.AddDocumentAsync(WriteFile("a.md", "# A\n\none\n\n# B\n\ntwo\n\n# C\n\nthree\n"));
+        await AddAssertedAsync(kb, WriteFile("a.md", "# A\n\none\n\n# B\n\ntwo\n\n# C\n\nthree\n"));
 
         Assert.Single(await kb.SearchAsync("one", topK: 1));
     }
@@ -254,8 +268,8 @@ public class KbTests : IDisposable
 
         var primary = WriteFile("primary.md", "Atlas controls the solar array.");
         var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
-        await kb.AddDocumentAsync(primary);
-        await kb.AddDocumentAsync(related);
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
         await kb.RegisterEntityAsync(
             new KbEntityMention("system", "Atlas", "system:atlas"),
             "Atlas controls the solar array.",
@@ -415,7 +429,7 @@ public class KbTests : IDisposable
         await kb.InitializeAsync();
 
         var source = WriteFile("source.md", "The [delivery team](https://example.test/team) prevents burnout.");
-        await kb.AddDocumentAsync(source);
+        await AddAssertedAsync(kb, source);
 
         await kb.RegisterEntityAsync(
             new KbEntityMention("concept", "delivery team", "concept:delivery-team"),
@@ -434,8 +448,8 @@ public class KbTests : IDisposable
 
         var bob = WriteFile("bob.md", "Bob Tagart maintains the velora routing plan.");
         var record = WriteFile("publisher.md", "Electronic Arts maintains the `NorthstarReceipt` publisher record.");
-        await kb.AddDocumentAsync(bob);
-        await kb.AddDocumentAsync(record);
+        await AddAssertedAsync(kb, bob);
+        await AddAssertedAsync(kb, record);
         await kb.RegisterEntityAsync(new KbEntityMention("person", "Bob Tagart", "person:bob tagart"), "Bob Tagart maintains the velora routing plan.", bob);
         await kb.RegisterEntityAsync(new KbEntityMention("organization", "Electronic Arts", "organization:electronic arts"), "Electronic Arts maintains the `NorthstarReceipt` publisher record.", record);
 
@@ -464,7 +478,7 @@ public class KbTests : IDisposable
         await kb.InitializeAsync();
 
         var source = WriteFile("source.md", "Atlas controls the solar array.");
-        await kb.AddDocumentAsync(source);
+        await AddAssertedAsync(kb, source);
 
         var before = DateTimeOffset.UtcNow.AddMinutes(-1);
         var callerSupplied = new DateTimeOffset(2001, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -495,8 +509,8 @@ public class KbTests : IDisposable
 
         var primary = WriteFile("primary.md", "Atlas controls the solar array.");
         var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
-        await kb.AddDocumentAsync(primary);
-        await kb.AddDocumentAsync(related);
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
 
@@ -525,8 +539,8 @@ public class KbTests : IDisposable
 
         var primary = WriteFile("primary.md", "Atlas controls the solar array.");
         var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
-        await kb.AddDocumentAsync(primary);
-        await kb.AddDocumentAsync(related);
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
         await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
@@ -577,7 +591,7 @@ public class KbTests : IDisposable
         await kb.InitializeAsync();
 
         var source = WriteFile("source.md", "Atlas controls the solar array.");
-        await kb.AddDocumentAsync(source);
+        await AddAssertedAsync(kb, source);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", source);
 
         var graphStore = new SqliteGraphStore(database);
@@ -611,9 +625,9 @@ public class KbTests : IDisposable
         var primary = WriteFile("primary.md", "Atlas controls the solar array.");
         var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
         var mirror = WriteFile("mirror.md", "Mirror arrays track the sun across the sky.");
-        await kb.AddDocumentAsync(primary);
-        await kb.AddDocumentAsync(related);
-        await kb.AddDocumentAsync(mirror);
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
+        await AddAssertedAsync(kb, mirror);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
@@ -670,7 +684,7 @@ public class KbTests : IDisposable
         await kb.InitializeAsync();
 
         var source = WriteFile("feed.md", "Atlas controls the solar array.");
-        await kb.AddDocumentAsync(source);
+        await AddAssertedAsync(kb, source);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", source);
 
         // A watermark before everything reports the document and the assertion, oldest first.
@@ -688,9 +702,13 @@ public class KbTests : IDisposable
         var latest = feed.Max(change => change.ChangedUtc);
         Assert.Empty(await kb.ListChangesSinceAsync(latest));
 
-        // Updating the document after that watermark reports the document again, alone.
+        // Updating the document re-stages it: the staged version and its withdrawn
+        // assertion stay out of the feed until extraction is asserted again.
         File.WriteAllText(source, "Atlas controls the solar array and the mirror field.");
         await kb.UpdateDocumentAsync(source);
+        Assert.Empty(await kb.ListChangesSinceAsync(latest));
+
+        await AssertZeroAsync(kb, source);
         var afterUpdate = await kb.ListChangesSinceAsync(latest);
         var updated = Assert.Single(afterUpdate);
         Assert.Equal(KbChangeKinds.DocumentChanged, updated.Kind);
@@ -706,8 +724,8 @@ public class KbTests : IDisposable
 
         var oldSource = WriteFile("old-feed.md", "Zephyr lanterns guide the harbor ferries at night.");
         var newSource = WriteFile("new-feed.md", "Quill lanterns guide the harbor ferries at dusk.");
-        await kb.AddDocumentAsync(oldSource);
-        await kb.AddDocumentAsync(newSource);
+        await AddAssertedAsync(kb, oldSource);
+        await AddAssertedAsync(kb, newSource);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
 
@@ -750,9 +768,9 @@ public class KbTests : IDisposable
         var primary = WriteFile("conflict-primary.md", "Atlas controls the solar array.");
         var related = WriteFile("conflict-related.md", "Heliostat records identify the sunward hold setting.");
         var mirror = WriteFile("conflict-mirror.md", "Mirror arrays track the sun across the sky.");
-        await kb.AddDocumentAsync(primary);
-        await kb.AddDocumentAsync(related);
-        await kb.AddDocumentAsync(mirror);
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
+        await AddAssertedAsync(kb, mirror);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
@@ -792,9 +810,9 @@ public class KbTests : IDisposable
         var primary = WriteFile("conflict2-primary.md", "Atlas controls the solar array.");
         var related = WriteFile("conflict2-related.md", "Heliostat records identify the sunward hold setting.");
         var mirror = WriteFile("conflict2-mirror.md", "Mirror arrays track the sun across the sky.");
-        await kb.AddDocumentAsync(primary);
-        await kb.AddDocumentAsync(related);
-        await kb.AddDocumentAsync(mirror);
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
+        await AddAssertedAsync(kb, mirror);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
@@ -841,9 +859,9 @@ public class KbTests : IDisposable
         var oldSource = WriteFile("old.md", "Zephyr lanterns guide the harbor ferries at night.");
         var newSource = WriteFile("new.md", "Quill lanterns guide the harbor ferries at dusk.");
         var plainSource = WriteFile("plain.md", "Harbor ferries publish their sailing times each morning.");
-        await kb.AddDocumentAsync(oldSource);
-        await kb.AddDocumentAsync(newSource);
-        await kb.AddDocumentAsync(plainSource);
+        await AddAssertedAsync(kb, oldSource);
+        await AddAssertedAsync(kb, newSource);
+        await AddAssertedAsync(kb, plainSource);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
 
@@ -893,8 +911,8 @@ public class KbTests : IDisposable
 
         var oldSource = WriteFile("old.md", "Zephyr lanterns guide the harbor ferries at night.");
         var newSource = WriteFile("new.md", "Quill lanterns guide the harbor ferries at dusk.");
-        await kb.AddDocumentAsync(oldSource);
-        await kb.AddDocumentAsync(newSource);
+        await AddAssertedAsync(kb, oldSource);
+        await AddAssertedAsync(kb, newSource);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Zephyr", "system:zephyr"), "Zephyr lanterns guide the harbor ferries at night.", oldSource);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Quill", "system:quill"), "Quill lanterns guide the harbor ferries at dusk.", newSource);
 
@@ -984,4 +1002,390 @@ public class KbTests : IDisposable
         Assert.Null(documentNode.LastVerifiedUtc);
         Assert.False(documentNode.AssertedUtcIsBackfilled);
     }
+    private static KbAssertionManifest AtlasManifest() => new(
+        new[]
+        {
+            new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "stated", 0.95),
+            new KbManifestEntity("system:heliostat", "system", "Heliostat", "Heliostat records identify the sunward hold setting.", "stated", 0.9)
+        },
+        new[]
+        {
+            new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", "inferred", 0.6)
+        });
+
+    [Fact]
+    public async Task Stage_StagedDocumentIsInvisibleUntilAsserted()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("staged.md", "Atlas controls the solar array. Heliostat records identify the sunward hold setting.");
+        var staged = await kb.StageDocumentAsync(source);
+
+        Assert.Equal(KbDocumentStates.Staged, staged.Document.State);
+        Assert.Equal("staged", staged.Outcome);
+        Assert.Empty(await kb.SearchAsync("Atlas solar array", topK: 5));
+        Assert.Empty(await kb.GraphSearchAsync("Atlas solar array", topK: 5, depth: 1));
+        Assert.Empty(await kb.ListEntitiesAsync());
+        Assert.Empty(await kb.ListConflictsAsync());
+        Assert.Empty(await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(1)));
+        Assert.Empty(await kb.ListChangesSinceAsync(DateTimeOffset.UtcNow.AddMinutes(-5)));
+
+        var stagedList = await kb.ListStagedDocumentsAsync();
+        var stagedDoc = Assert.Single(stagedList);
+        Assert.Equal(staged.Document.Id, stagedDoc.Id);
+        Assert.Contains("awaiting extraction", stagedDoc.StagedReason);
+        var status = await kb.GetIndexingStatusAsync();
+        Assert.Equal(1, status.StagedCount);
+        Assert.Equal(0, status.AssertedCount);
+
+        // Re-adding unchanged staged content is a no-op that stays staged.
+        var again = await kb.StageDocumentAsync(source);
+        Assert.Equal("unchanged-staged", again.Outcome);
+        Assert.Equal(KbDocumentStates.Staged, again.Document.State);
+
+        // Standalone enrichment cannot bypass the assert intake path.
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.RegisterEntityAsync(
+            new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", source));
+        Assert.Contains("kb assert", error.Message);
+    }
+
+    [Fact]
+    public async Task Assert_RegistersAtomicallyAndMakesDocumentVisible()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("related.md", "Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AssertDocumentAsync(related, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:heliostat", "system", "Heliostat", "Heliostat records identify the sunward hold setting.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>()));
+
+        // Relationship endpoint resolves against the already-registered live entity.
+        var result = await kb.AssertDocumentAsync(primary, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "stated", 0.95) },
+            new[] { new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", "inferred", 0.6) }));
+
+        Assert.Equal(KbDocumentStates.Asserted, result.Document.State);
+        Assert.NotNull(result.Document.AssertedUtc);
+        Assert.Equal(1, result.EntityCount);
+        Assert.Equal(1, result.RelationshipCount);
+        Assert.Equal(2, (await kb.ListEntitiesAsync()).Count);
+        Assert.NotEmpty(await kb.SearchAsync("Atlas solar array", topK: 5));
+        var graph = await kb.GraphSearchAsync("Atlas solar array", topK: 1, depth: 1);
+        Assert.Contains(graph, hit => hit.SourcePath == Path.GetFullPath(related) && hit.FromGraphExpansion);
+        Assert.Empty(await kb.ListStagedDocumentsAsync());
+
+        // Unchanged asserted document re-adds as a no-op success.
+        var again = await kb.StageDocumentAsync(primary);
+        Assert.Equal("unchanged-asserted", again.Outcome);
+    }
+
+    [Fact]
+    public async Task Assert_BadEvidence_RollsBackAndStaysStagedWithReason()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("bad-evidence.md", "Atlas controls the solar array. Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(source);
+
+        var manifest = AtlasManifest() with
+        {
+            Relationships = new[]
+            {
+                new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "This sentence is not in the document.", "stated", 0.9)
+            }
+        };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.AssertDocumentAsync(source, manifest));
+        Assert.Contains("evidence was not found", error.Message);
+
+        // Nothing registered: no entities, document still staged with the reason.
+        Assert.Empty(await kb.ListEntitiesAsync());
+        Assert.Empty(await kb.SearchAsync("Atlas solar array", topK: 5));
+        var stagedDoc = Assert.Single(await kb.ListStagedDocumentsAsync());
+        Assert.Contains("evidence was not found", stagedDoc.StagedReason);
+
+        // The same document asserts cleanly once the manifest is fixed.
+        await kb.AssertDocumentAsync(source, AtlasManifest());
+        Assert.Equal(2, (await kb.ListEntitiesAsync()).Count);
+    }
+
+    [Fact]
+    public async Task Assert_InferredConfidenceCapAndClassificationAreEnforced()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("inferred.md", "Atlas controls the solar array.");
+        await kb.AddDocumentAsync(source);
+
+        var overCap = new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "inferred", 0.71) },
+            Array.Empty<KbManifestRelationship>());
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.AssertDocumentAsync(source, overCap));
+        Assert.Contains("inferred cap", error.Message);
+
+        var unclassified = new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", null, 0.9) },
+            Array.Empty<KbManifestRelationship>());
+        error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.AssertDocumentAsync(source, unclassified));
+        Assert.Contains("assertionType", error.Message);
+
+        Assert.Single(await kb.ListStagedDocumentsAsync());
+        Assert.Empty(await kb.ListEntitiesAsync());
+
+        // Inferred at the cap is accepted.
+        await kb.AssertDocumentAsync(source, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "inferred", 0.7) },
+            Array.Empty<KbManifestRelationship>()));
+        Assert.Single(await kb.ListEntitiesAsync());
+    }
+
+    [Fact]
+    public async Task Assert_ZeroAssertionsRequireExplicitReason()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("plain.md", "Harbor ferries publish their sailing times each morning.");
+        await kb.AddDocumentAsync(source);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.AssertDocumentAsync(
+            source, new KbAssertionManifest(Array.Empty<KbManifestEntity>(), Array.Empty<KbManifestRelationship>())));
+        Assert.Contains("noAssertionsReason", error.Message);
+        Assert.Single(await kb.ListStagedDocumentsAsync());
+
+        var result = await kb.AssertDocumentAsync(
+            source, KbAssertionManifest.Empty("timetable notice with no extractable entities or relationships"));
+        Assert.Equal(KbDocumentStates.Asserted, result.Document.State);
+        Assert.Equal("timetable notice with no extractable entities or relationships", result.NoAssertionsReason);
+        Assert.NotEmpty(await kb.SearchAsync("Harbor ferries sailing times", topK: 5));
+    }
+
+    [Fact]
+    public async Task Assert_AliasCollisionIsRejectedWithExistingKeySuggestion()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var bob = WriteFile("bob.md", "Bob Tagart authorized Electronic Arts.");
+        await kb.AddDocumentAsync(bob);
+        await kb.AssertDocumentAsync(bob, new KbAssertionManifest(
+            new[] { new KbManifestEntity("person:bob tagart", "person", "Bob Tagart", "Bob Tagart authorized Electronic Arts.", "stated", 0.95) },
+            Array.Empty<KbManifestRelationship>()));
+
+        var duplicate = WriteFile("duplicate.md", "Bob Tagart signed the ledger.");
+        await kb.AddDocumentAsync(duplicate);
+
+        // Same entity under a differently-separated key: rejected, existing key suggested.
+        var keyCollision = new KbAssertionManifest(
+            new[] { new KbManifestEntity("person:bob-tagart", "person", "Bob Tagart", "Bob Tagart signed the ledger.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>());
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.AssertDocumentAsync(duplicate, keyCollision));
+        Assert.Contains("person:bob tagart", error.Message);
+        Assert.Contains("collides", error.Message);
+
+        // Same surface under a new key: also rejected with the existing key.
+        var surfaceCollision = new KbAssertionManifest(
+            new[] { new KbManifestEntity("person:robert tagart", "person", "Bob Tagart", "Bob Tagart signed the ledger.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>());
+        error = await Assert.ThrowsAsync<InvalidOperationException>(() => kb.AssertDocumentAsync(duplicate, surfaceCollision));
+        Assert.Contains("person:bob tagart", error.Message);
+
+        Assert.Single(await kb.ListEntitiesAsync());
+        Assert.Single(await kb.ListStagedDocumentsAsync());
+
+        // Using the existing key asserts cleanly and adds a second live source.
+        await kb.AssertDocumentAsync(duplicate, new KbAssertionManifest(
+            new[] { new KbManifestEntity("person:bob tagart", "person", "Bob Tagart", "Bob Tagart signed the ledger.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>()));
+        Assert.Single(await kb.ListEntitiesAsync());
+    }
+
+    [Fact]
+    public async Task ChangedDocument_SupersedesPriorAssertionsAndRestagesUntilReasserted()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("changing.md", "Atlas controls the solar array. Heliostat records identify the sunward hold setting.");
+        var shared = WriteFile("shared.md", "Atlas also guides the harbor ferries.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AssertDocumentAsync(primary, AtlasManifest());
+        await kb.AddDocumentAsync(shared);
+        await kb.AssertDocumentAsync(shared, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas also guides the harbor ferries.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>()));
+        Assert.Equal(2, (await kb.ListEntitiesAsync()).Count);
+
+        // Change the primary document: it re-stages, its relationship and the
+        // heliostat entity withdraw, but Atlas stays live through the shared doc.
+        File.WriteAllText(primary, "Atlas controls the mirror field now. Zephyr records identify the night setting.");
+        var restaged = await kb.StageDocumentAsync(primary);
+        Assert.Equal(KbDocumentStates.Staged, restaged.Document.State);
+        Assert.Contains("changed", restaged.Document.StagedReason);
+
+        var entities = await kb.ListEntitiesAsync();
+        Assert.Contains(entities, entity => entity.Key == "system:atlas");
+        Assert.DoesNotContain(entities, entity => entity.Key == "system:heliostat");
+        Assert.Empty(await kb.ListConflictsAsync());
+        Assert.DoesNotContain(
+            await kb.SearchAsync("Atlas mirror field", topK: 5),
+            hit => hit.SourcePath == Path.GetFullPath(primary));
+        Assert.DoesNotContain(
+            await kb.GraphSearchAsync("Atlas harbor ferries", topK: 5, depth: 2),
+            hit => hit.SourcePath == Path.GetFullPath(primary));
+        var due = await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(1));
+        Assert.DoesNotContain(due, assertion => assertion.Key == "system:heliostat");
+        Assert.DoesNotContain(due, assertion => assertion.Predicate == "uses");
+
+        // Re-asserting against the new content completes indexing again.
+        await kb.AssertDocumentAsync(primary, new KbAssertionManifest(
+            new[]
+            {
+                new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the mirror field now.", "stated", 0.95),
+                new KbManifestEntity("system:zephyr", "system", "Zephyr", "Zephyr records identify the night setting.", "stated", 0.9)
+            },
+            new[]
+            {
+                new KbManifestRelationship("system:atlas", "uses", "system:zephyr", "Atlas controls the mirror field now.", "inferred", 0.6)
+            }));
+        Assert.Contains(await kb.ListEntitiesAsync(), entity => entity.Key == "system:zephyr");
+        Assert.Contains(
+            await kb.SearchAsync("Atlas mirror field", topK: 5),
+            hit => hit.SourcePath == Path.GetFullPath(primary));
+    }
+
+    [Fact]
+    public async Task LegacyDocument_BackfillAssertCompletesWithoutReembedding()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("legacy.md", "Atlas controls the solar array. Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(source);
+
+        // Simulate a pre-staged-indexing document: legacy state, visible.
+        using (var command = database.CreateCommand("UPDATE Documents SET State = 'legacy', StagedReason = NULL;"))
+        {
+            command.ExecuteNonQuery();
+        }
+
+        var chunkIdsBefore = await ReadChunkIdsAsync(database);
+        Assert.NotEmpty(await kb.SearchAsync("Atlas solar array", topK: 5));
+        var status = await kb.GetIndexingStatusAsync();
+        Assert.Equal(1, status.LegacyCount);
+
+        var result = await kb.AssertDocumentAsync(source, AtlasManifest());
+        Assert.Equal(KbDocumentStates.Asserted, result.Document.State);
+        Assert.Equal(chunkIdsBefore, await ReadChunkIdsAsync(database));
+        Assert.Equal(2, (await kb.ListEntitiesAsync()).Count);
+        Assert.Equal(0, (await kb.GetIndexingStatusAsync()).LegacyCount);
+    }
+
+    private static async Task<List<long>> ReadChunkIdsAsync(KbDatabase database)
+    {
+        using var command = database.CreateCommand("SELECT Id FROM Chunks ORDER BY Id;");
+        using var reader = await command.ExecuteReaderAsync();
+        var ids = new List<long>();
+        while (await reader.ReadAsync())
+        {
+            ids.Add(reader.GetInt64(0));
+        }
+
+        return ids;
+    }
+
+    [Fact]
+    public async Task Migration0003_MarksExistingDocumentsLegacyAndBackfillsAssertionSources()
+    {
+        var databasePath = Path.Combine(_directory, "pre-staged.db");
+        using var database = new KbDatabase(databasePath);
+
+        using (var create = database.CreateCommand(
+                   "CREATE TABLE IF NOT EXISTS MigrationHistory (Id TEXT PRIMARY KEY, AppliedUtc TEXT NOT NULL);"))
+        {
+            create.ExecuteNonQuery();
+        }
+
+        // Bring the database to the pre-staged schema (0001 + 0002) only.
+        foreach (var migration in SqliteSchema.Migrations.Take(2))
+        {
+            using var apply = database.CreateCommand(migration.Sql);
+            apply.ExecuteNonQuery();
+            using var record = database.CreateCommand("INSERT INTO MigrationHistory (Id, AppliedUtc) VALUES ($id, $utc);");
+            record.Parameters.AddWithValue("$id", migration.Id);
+            record.Parameters.AddWithValue("$utc", DateTimeOffset.UtcNow.ToString("O"));
+            record.ExecuteNonQuery();
+        }
+
+        using (var seed = database.CreateCommand("""
+            INSERT INTO Documents (Id, SourcePath, Title, ContentHash, ContentType, UpdatedUtc)
+            VALUES (1, 'doc.md', 'doc', 'hash-1', 'text/markdown', '2026-01-01T00:00:00.0000000+00:00');
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (1, 'chunk', 'doc.md#0', NULL, 1);
+            INSERT INTO Nodes (Id, Kind, Key, ChunkId, DocumentId) VALUES (2, 'entity', 'system:atlas', NULL, NULL);
+            INSERT INTO Edges (SourceNodeId, TargetNodeId, Kind, Weight) VALUES (1, 2, 'mentions', 1.0);
+            """))
+        {
+            seed.ExecuteNonQuery();
+        }
+
+        SqliteSchema.Apply(database.Connection);
+
+        var store = new SqliteVectorStore(database);
+        var document = await store.GetDocumentByIdAsync(1);
+        Assert.NotNull(document);
+        Assert.Equal(KbDocumentStates.Legacy, document.State);
+
+        var sources = await new SqliteGraphStore(database).GetAssertionSourcesAsync(new long[] { 2 });
+        var source = Assert.Single(sources);
+        Assert.Equal(1, source.DocumentId);
+        Assert.Equal("doc.md", source.SourcePath);
+        Assert.Equal("hash-1", source.ContentHash);
+        Assert.Equal(KbAssertionSourceStates.Live, source.State);
+    }
+
+    [Fact]
+    public async Task GraphSearch_StagedNeighbourIsExcluded()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("graph-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("graph-related.md", "Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AssertDocumentAsync(related, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:heliostat", "system", "Heliostat", "Heliostat records identify the sunward hold setting.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>()));
+        await kb.AssertDocumentAsync(primary, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "stated", 0.95) },
+            new[] { new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", "stated", 0.9) }));
+
+        var before = await kb.GraphSearchAsync("Atlas solar array", topK: 1, depth: 1);
+        Assert.Contains(before, hit => hit.SourcePath == Path.GetFullPath(related));
+
+        // Changing the neighbour re-stages it; graph expansion must not reach it,
+        // and the withdrawn heliostat entity leaves the live entity list.
+        File.WriteAllText(related, "Heliostat records identify the moonward hold setting instead.");
+        await kb.AddDocumentAsync(related);
+
+        var after = await kb.GraphSearchAsync("Atlas solar array", topK: 5, depth: 2);
+        Assert.DoesNotContain(after, hit => hit.SourcePath == Path.GetFullPath(related));
+        Assert.DoesNotContain(await kb.ListEntitiesAsync(), entity => entity.Key == "system:heliostat");
+    }
+
 }
