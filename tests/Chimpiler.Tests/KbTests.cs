@@ -297,6 +297,36 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public void GraphTrailScoring_DownweightFallsWithDegree()
+    {
+        Assert.Equal(1.0, GraphTrailScoring.Downweight(0));
+        Assert.True(GraphTrailScoring.Downweight(1) < GraphTrailScoring.Downweight(0));
+        Assert.True(GraphTrailScoring.Downweight(484) < GraphTrailScoring.Downweight(10));
+        Assert.False(GraphTrailScoring.IsHub(99));
+        Assert.True(GraphTrailScoring.IsHub(GraphTrailScoring.HubDegreeThreshold));
+    }
+
+    [Fact]
+    public void GraphTrailScoring_UnnamedHubPenalizesTrail_NamedHubDoesNot()
+    {
+        var degrees = new[] { 2, GraphTrailScoring.HubDegreeThreshold + 50, 3 };
+        var named = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false);
+        var unnamed = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: true);
+        Assert.Equal(named * GraphTrailScoring.HubPenaltyFactor, unnamed, precision: 10);
+        Assert.True(GraphTrailScoring.QueryNamesEntity("What did Joel Martinez direct?", "person:joel martinez"));
+        Assert.True(GraphTrailScoring.QueryNamesEntity("What did Joel direct?", "person:joel martinez"));
+        Assert.False(GraphTrailScoring.QueryNamesEntity("Who is handling the UCSF researcher lead?", "person:joel martinez"));
+    }
+
+    [Fact]
+    public void GraphTrailScoring_HubTrailScoresBelowDirectTrail()
+    {
+        var direct = GraphTrailScoring.ScoreTrail(new[] { 2, 3 }, passesThroughUnnamedHub: false);
+        var throughHub = GraphTrailScoring.ScoreTrail(new[] { 2, 484, 3 }, passesThroughUnnamedHub: true);
+        Assert.True(throughHub < direct);
+    }
+
+    [Fact]
     public async Task GraphSearch_OnEmptyKnowledgeBase_ReturnsNoResults()
     {
         using var database = CreateDatabase();

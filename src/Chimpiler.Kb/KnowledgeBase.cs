@@ -282,19 +282,35 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
                 .ToList();
         }
 
+        // Trail scoring (2026-12-18 eval family): neighbours rank by the best
+        // trail that reaches them, with degree downweighting per entity on the
+        // trail and a heavy penalty for trails through a hub the query does
+        // not name. Before this, every neighbour carried one flat score and
+        // ordering fell to chunk id, so hub-flooded trails crowded out the
+        // trails a question actually asked for.
+        var trailScores = await ScoreTrailsAsync(traversals, pathNodes, query, cancellationToken).ConfigureAwait(false);
+
         var trails = await DescribeTrailsAsync(traversals, cancellationToken).ConfigureAwait(false);
         var neighbourChunks = await _vectorStore.GetChunksAsync(traversals.Select(traversal => traversal.ChunkId).ToList(), cancellationToken).ConfigureAwait(false);
         var neighbours = (await AnnotateResultsAsync(neighbourChunks, cancellationToken).ConfigureAwait(false))
             .Where(result => includeSuperseded || !result.IsSuperseded)
             .Select(result => result with { GraphTrail = trails.GetValueOrDefault(result.ChunkId) })
             .GroupBy(result => result.DocumentId)
-            .Select(group => group.OrderBy(result => result.ChunkId).First())
+            .Select(group => group
+                .OrderByDescending(result => trailScores.GetValueOrDefault(result.ChunkId))
+                .ThenBy(result => result.ChunkId)
+                .First())
+            .OrderByDescending(result => trailScores.GetValueOrDefault(result.ChunkId))
+            .ThenBy(result => result.ChunkId)
             .Take(topK)
             .ToList();
         var lowestSeedScore = seeds.Count == 0 ? 1.0 : seeds.Min(s => s.Score);
 
         var combined = seeds
-            .Concat(neighbours.Select(n => n with { Score = lowestSeedScore * GraphExpansionWeight }))
+            .Concat(neighbours.Select(n => n with
+            {
+                Score = lowestSeedScore * GraphExpansionWeight * trailScores.GetValueOrDefault(n.ChunkId, 1.0),
+            }))
             .OrderByDescending(r => r.Score)
             .ThenBy(r => r.ChunkId)
             .ToList();
@@ -956,6 +972,77 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
     private async Task<KbNode> RequireEntityAsync(string key, CancellationToken cancellationToken) =>
         await _graphStore.GetNodeAsync(NodeKinds.Entity, key, cancellationToken).ConfigureAwait(false)
         ?? throw new InvalidOperationException($"Entity '{key}' is not a live assertion. Run 'chimpiler kb entities' to list available entity keys.");
+
+    /// <summary>
+    /// Best trail score per reached chunk. An entity's degree is its count of
+    /// distinct relationship events (subject/object edges), matching how the
+    /// eval family measured hub degree on the live graph.
+    /// </summary>
+    private async Task<IReadOnlyDictionary<long, double>> ScoreTrailsAsync(
+        IReadOnlyList<GraphTraversal> traversals,
+        IReadOnlyList<KbNode> pathNodes,
+        string query,
+        CancellationToken cancellationToken)
+    {
+        var entityNodes = pathNodes
+            .Where(node => node.Kind == NodeKinds.Entity)
+            .ToDictionary(node => node.Id);
+        if (entityNodes.Count == 0)
+        {
+            return new Dictionary<long, double>();
+        }
+
+        var edges = await _graphStore
+            .GetEdgesForNodesAsync(entityNodes.Keys.ToList(), cancellationToken)
+            .ConfigureAwait(false);
+        var eventsByEntity = entityNodes.Keys.ToDictionary(id => id, _ => new HashSet<long>());
+        foreach (var edge in edges)
+        {
+            if (edge.Kind is not (EdgeKinds.Subject or EdgeKinds.Object))
+            {
+                continue;
+            }
+
+            if (eventsByEntity.TryGetValue(edge.SourceNodeId, out var sourceEvents))
+            {
+                sourceEvents.Add(edge.TargetNodeId);
+            }
+
+            if (eventsByEntity.TryGetValue(edge.TargetNodeId, out var targetEvents))
+            {
+                targetEvents.Add(edge.SourceNodeId);
+            }
+        }
+
+        var scores = new Dictionary<long, double>();
+        foreach (var traversal in traversals)
+        {
+            var degrees = new List<int>();
+            var throughUnnamedHub = false;
+            foreach (var nodeId in traversal.NodeIds)
+            {
+                if (!entityNodes.TryGetValue(nodeId, out var entity))
+                {
+                    continue;
+                }
+
+                var degree = eventsByEntity[nodeId].Count;
+                degrees.Add(degree);
+                if (GraphTrailScoring.IsHub(degree) && !GraphTrailScoring.QueryNamesEntity(query, entity.Key))
+                {
+                    throughUnnamedHub = true;
+                }
+            }
+
+            var score = GraphTrailScoring.ScoreTrail(degrees, throughUnnamedHub);
+            if (!scores.TryGetValue(traversal.ChunkId, out var best) || score > best)
+            {
+                scores[traversal.ChunkId] = score;
+            }
+        }
+
+        return scores;
+    }
 
     private async Task<IReadOnlyDictionary<long, string>> DescribeTrailsAsync(
         IReadOnlyList<GraphTraversal> traversals,
