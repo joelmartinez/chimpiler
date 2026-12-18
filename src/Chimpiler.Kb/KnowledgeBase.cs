@@ -526,10 +526,23 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
             live.Add(assertion);
         }
 
+        // Conflicts gating (2026-12-18 build sub-chunk 2): only single-valued
+        // canonical predicates can contradict — a subject has exactly one true
+        // object for located_in / is_a / spouse_of / held_at, so two different
+        // live objects are a real candidate. Multi-valued predicates (directed,
+        // uses, approved, …) and unmapped provisional spellings produce only
+        // false positives: the step (3) eval cut 680 baseline pairs to 2
+        // candidates this way, and moved_to is demoted out of the single-valued
+        // set (its only candidate was a temporal migration). Grouping keys on
+        // the canonical form, so different spellings of one canonical claim
+        // ("lives in" vs "is located in") still meet.
         var conflicts = new List<KbConflict>();
-        foreach (var group in live.GroupBy(assertion => (assertion.SubjectKey, assertion.Predicate)))
+        foreach (var group in live
+            .Select(assertion => (Assertion: assertion, Canonical: CanonicalPredicates.Resolve(assertion.Predicate)))
+            .Where(pair => pair.Canonical is not null && CanonicalPredicates.IsSingleValued(pair.Canonical))
+            .GroupBy(pair => (pair.Assertion.SubjectKey, pair.Canonical)))
         {
-            var ordered = group.OrderBy(assertion => assertion.NodeId).ToList();
+            var ordered = group.Select(pair => pair.Assertion).OrderBy(assertion => assertion.NodeId).ToList();
             for (var i = 0; i < ordered.Count; i++)
             {
                 for (var j = i + 1; j < ordered.Count; j++)

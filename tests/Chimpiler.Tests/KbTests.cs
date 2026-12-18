@@ -809,25 +809,107 @@ public class KbTests : IDisposable
         Assert.Empty(await kb.ListConflictsAsync());
 
         await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
-            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+            "system:atlas", "is located in", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
         // A single claim cannot conflict with itself.
         Assert.Empty(await kb.ListConflictsAsync());
 
         await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
-            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+            "system:atlas", "is located in", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
         // A different predicate on the same subject is a different claim, not a conflict.
         await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
             "system:atlas", "orbits", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
 
         var conflict = Assert.Single(await kb.ListConflictsAsync());
         Assert.Equal("system:atlas", conflict.SubjectKey);
-        Assert.Equal("uses", conflict.Predicate);
+        Assert.Equal("is located in", conflict.Predicate);
         Assert.Equal(
             new[] { "system:heliostat", "system:mirror" },
             new[] { conflict.First.ObjectKey, conflict.Second.ObjectKey }.OrderBy(key => key).ToArray());
         // Both sides carry their evidence, so a verifier can settle the pair in place.
         Assert.Equal("Atlas controls the solar array.", conflict.First.Evidence);
         Assert.Equal("unit-test", conflict.First.Provenance);
+    }
+
+    [Fact]
+    public async Task ListConflicts_MultiValuedAndDemotedPredicatesWithDifferentObjects_AreNotConflicts()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("conflict3-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("conflict3-related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("conflict3-mirror.md", "Mirror arrays track the sun across the sky.");
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
+        await AddAssertedAsync(kb, mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+
+        // Multi-valued: one subject can use many things without contradiction.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        // moved_to was demoted from single-valued by the step (3) eval: a
+        // temporal migration names two objects over time, not a contradiction.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "moved to", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "moved to", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        // An unmapped (provisional) spelling never feeds conflict logic either.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "orbits", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "orbits", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+
+        Assert.Empty(await kb.ListConflictsAsync());
+    }
+
+    [Fact]
+    public async Task ListConflicts_DifferentSpellingsOfOneCanonicalPredicate_StillMeet()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("conflict4-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("conflict4-related.md", "Heliostat records identify the sunward hold setting.");
+        var mirror = WriteFile("conflict4-mirror.md", "Mirror arrays track the sun across the sky.");
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
+        await AddAssertedAsync(kb, mirror);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Atlas", "system:atlas"), "Atlas controls the solar array.", primary);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
+        await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
+
+        // "lives in" and "is located in" are two spellings of located_in.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "lives in", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas", "is located in", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+
+        Assert.Single(await kb.ListConflictsAsync());
+    }
+
+    [Fact]
+    public void CanonicalPredicates_ResolvesAliasesPatternsAndSingleValuedSet()
+    {
+        Assert.Equal("located_in", CanonicalPredicates.Resolve("is located in"));
+        Assert.Equal("located_in", CanonicalPredicates.Resolve("Lives In"));
+        Assert.Equal("directed", CanonicalPredicates.Resolve("was directed by"));
+        Assert.Equal("created", CanonicalPredicates.Resolve("built the first version of"));
+        Assert.Equal("moved_to", CanonicalPredicates.Resolve("moved to"));
+        Assert.Null(CanonicalPredicates.Resolve("orbits"));
+        Assert.Null(CanonicalPredicates.Resolve(null));
+        Assert.True(CanonicalPredicates.IsSingleValuedPredicate("is located in"));
+        Assert.True(CanonicalPredicates.IsSingleValuedPredicate("held at"));
+        Assert.False(CanonicalPredicates.IsSingleValuedPredicate("moved to"));
+        Assert.False(CanonicalPredicates.IsSingleValuedPredicate("uses"));
+        Assert.Equal(
+            new[] { "held_at", "is_a", "located_in", "spouse_of" },
+            CanonicalPredicates.SingleValuedCanonicals.OrderBy(name => name).ToArray());
     }
 
     [Fact]
@@ -847,9 +929,9 @@ public class KbTests : IDisposable
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Heliostat", "system:heliostat"), "Heliostat records identify the sunward hold setting.", related);
         await kb.RegisterEntityAsync(new KbEntityMention("system", "Mirror", "system:mirror"), "Mirror arrays track the sun across the sky.", mirror);
         await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
-            "system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+            "system:atlas", "is located in", "system:heliostat", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
         await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
-            "system:atlas", "uses", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
+            "system:atlas", "is located in", "system:mirror", "Atlas controls the solar array.", primary, 1.0, "unit-test"));
         Assert.Single(await kb.ListConflictsAsync());
 
         var graphStore = new SqliteGraphStore(database);
