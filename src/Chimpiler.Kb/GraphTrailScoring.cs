@@ -6,9 +6,11 @@ namespace Chimpiler.Kb;
 /// The eval found that flat neighbour scoring lets a high-degree hub flood
 /// every result: degree downweighting improved every gold trail's rank, and
 /// hub marking with a mandatory explicit-query override gave the best ranks
-/// on hub-flooded queries. Canonical-predicate boosting, conflicts gating,
-/// and salience storage ship as separate sub-chunks; this type carries only
-/// the downweighting and hub mechanisms the eval earned.
+/// on hub-flooded queries. The eval rejected canonical-predicate traversal
+/// as a hard filter (two gold trails ride on tail spellings), so canonical
+/// mapping ships here as a per-edge boost and provisional (unmapped)
+/// spellings stay traversable at a lower per-edge weight — never excluded.
+/// Conflicts gating and salience storage ship as separate sub-chunks.
 /// </summary>
 public static class GraphTrailScoring
 {
@@ -17,6 +19,34 @@ public static class GraphTrailScoring
 
     /// <summary>Multiplier applied to a trail that passes through a hub the query does not name.</summary>
     public const double HubPenaltyFactor = 0.05;
+
+    /// <summary>
+    /// Per-edge factor for a relationship whose predicate resolves to a
+    /// canonical predicate. The step (3) eval's one canonical-mapped gold
+    /// trail jumped to rank 8 under predicate-aware scoring, the best
+    /// single-mechanism result in the family — as a boost, not a filter.
+    /// </summary>
+    public const double CanonicalPredicateBoostFactor = 1.25;
+
+    /// <summary>
+    /// Per-edge factor for a relationship whose predicate resolves to no
+    /// canonical predicate (a provisional spelling). Provisional edges stay
+    /// traversable — two of the eval's four gold trails ride on them — but
+    /// count for less than a canonical edge until a promotion pass maps
+    /// their spelling.
+    /// </summary>
+    public const double ProvisionalPredicateFactor = 0.5;
+
+    /// <summary>
+    /// The per-edge predicate factor for one relationship: the canonical
+    /// boost when the spelling resolves through
+    /// <see cref="CanonicalPredicates"/>, the provisional weight when it
+    /// does not (including a missing predicate).
+    /// </summary>
+    public static double PredicateFactor(string? predicate) =>
+        CanonicalPredicates.Resolve(predicate) is not null
+            ? CanonicalPredicateBoostFactor
+            : ProvisionalPredicateFactor;
 
     /// <summary>
     /// Per-entity downweight: 1 / (1 + log2(degree + 1)). A degree-0 entity
@@ -69,18 +99,31 @@ public static class GraphTrailScoring
     /// <summary>
     /// Scores one trail as the geometric mean of its entities' downweights,
     /// multiplied by <see cref="HubPenaltyFactor"/> when the trail passes
-    /// through a hub the query does not name. A trail with no entities
-    /// scores at full weight.
+    /// through a hub the query does not name, and by the geometric mean of
+    /// its edges' predicate factors when <paramref name="trailPredicates"/>
+    /// is supplied (canonical edges boost the trail, provisional edges
+    /// weigh it down; neither is ever filtered out). A trail with no
+    /// entities scores at full weight before the hub and predicate factors.
     /// </summary>
-    public static double ScoreTrail(IReadOnlyList<int> entityDegrees, bool passesThroughUnnamedHub)
+    public static double ScoreTrail(
+        IReadOnlyList<int> entityDegrees,
+        bool passesThroughUnnamedHub,
+        IReadOnlyList<string?>? trailPredicates = null)
     {
-        if (entityDegrees.Count == 0)
+        var score = entityDegrees.Count == 0
+            ? 1.0
+            : Math.Exp(entityDegrees.Sum(degree => Math.Log(Downweight(degree))) / entityDegrees.Count);
+        if (passesThroughUnnamedHub)
         {
-            return passesThroughUnnamedHub ? HubPenaltyFactor : 1.0;
+            score *= HubPenaltyFactor;
         }
 
-        var logSum = entityDegrees.Sum(degree => Math.Log(Downweight(degree)));
-        var score = Math.Exp(logSum / entityDegrees.Count);
-        return passesThroughUnnamedHub ? score * HubPenaltyFactor : score;
+        if (trailPredicates is { Count: > 0 })
+        {
+            var predicateLogSum = trailPredicates.Sum(predicate => Math.Log(PredicateFactor(predicate)));
+            score *= Math.Exp(predicateLogSum / trailPredicates.Count);
+        }
+
+        return score;
     }
 }

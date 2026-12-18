@@ -297,6 +297,42 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public async Task GraphSearch_ProvisionalPredicateTrailStillSurfaces()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("pred-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("pred-related.md", "Heliostat records identify the sunward hold setting.");
+        await AddAssertedAsync(kb, primary);
+        await AddAssertedAsync(kb, related);
+        await kb.RegisterEntityAsync(
+            new KbEntityMention("system", "Atlas", "system:atlas"),
+            "Atlas controls the solar array.",
+            primary);
+        await kb.RegisterEntityAsync(
+            new KbEntityMention("system", "Heliostat", "system:heliostat"),
+            "Heliostat records identify the sunward hold setting.",
+            related);
+        // "orbits" resolves to no canonical predicate: the trail is
+        // provisional, weighed down by the predicate factor but never
+        // filtered out of traversal.
+        await kb.AddEntityRelationshipAsync(new KbEntityRelationship(
+            "system:atlas",
+            "orbits",
+            "system:heliostat",
+            "Atlas controls the solar array.",
+            primary));
+
+        var graph = await kb.GraphSearchAsync("Atlas solar array", topK: 1, depth: 1);
+
+        var graphHit = Assert.Single(graph, result => result.SourcePath == Path.GetFullPath(related));
+        Assert.True(graphHit.FromGraphExpansion);
+        Assert.Equal("system:atlas \u2192 orbits \u2192 system:heliostat", graphHit.GraphTrail);
+    }
+
+    [Fact]
     public void GraphTrailScoring_DownweightFallsWithDegree()
     {
         Assert.Equal(1.0, GraphTrailScoring.Downweight(0));
@@ -324,6 +360,31 @@ public class KbTests : IDisposable
         var direct = GraphTrailScoring.ScoreTrail(new[] { 2, 3 }, passesThroughUnnamedHub: false);
         var throughHub = GraphTrailScoring.ScoreTrail(new[] { 2, 484, 3 }, passesThroughUnnamedHub: true);
         Assert.True(throughHub < direct);
+    }
+
+    [Fact]
+    public void GraphTrailScoring_PredicateFactorBoostsCanonicalAndWeighsProvisional()
+    {
+        Assert.Equal(GraphTrailScoring.CanonicalPredicateBoostFactor, GraphTrailScoring.PredicateFactor("uses"));
+        Assert.Equal(GraphTrailScoring.CanonicalPredicateBoostFactor, GraphTrailScoring.PredicateFactor("is located in"));
+        Assert.Equal(GraphTrailScoring.ProvisionalPredicateFactor, GraphTrailScoring.PredicateFactor("orbits"));
+        Assert.Equal(GraphTrailScoring.ProvisionalPredicateFactor, GraphTrailScoring.PredicateFactor(null));
+    }
+
+    [Fact]
+    public void GraphTrailScoring_CanonicalTrailScoresAboveProvisionalTrail_NeitherFiltered()
+    {
+        var degrees = new[] { 2, 3 };
+        var plain = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false);
+        var canonical = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false, new string?[] { "uses", "directed" });
+        var provisional = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false, new string?[] { "orbits", "handles" });
+        var mixed = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false, new string?[] { "uses", "orbits" });
+        Assert.Equal(plain * GraphTrailScoring.CanonicalPredicateBoostFactor, canonical, precision: 10);
+        Assert.Equal(plain * GraphTrailScoring.ProvisionalPredicateFactor, provisional, precision: 10);
+        Assert.True(canonical > plain);
+        Assert.True(plain > mixed);
+        Assert.True(mixed > provisional);
+        Assert.True(provisional > 0);
     }
 
     [Fact]

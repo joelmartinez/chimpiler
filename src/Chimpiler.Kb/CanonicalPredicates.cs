@@ -184,8 +184,9 @@ public static class CanonicalPredicates
     /// <summary>
     /// Resolves a predicate spelling to its canonical predicate, or null
     /// when the spelling maps to nothing (a provisional spelling: stored
-    /// and searchable, but excluded from conflict logic and predicate-aware
-    /// traversal until a promotion pass maps it).
+    /// and searchable, excluded from conflict logic, and traversable in
+    /// graph search at the lower provisional weight until a promotion
+    /// pass maps it).
     /// </summary>
     public static string? Resolve(string? predicate)
     {

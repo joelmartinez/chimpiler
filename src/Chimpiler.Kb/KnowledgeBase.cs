@@ -285,7 +285,9 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
         // Trail scoring (2026-12-18 eval family): neighbours rank by the best
         // trail that reaches them, with degree downweighting per entity on the
         // trail and a heavy penalty for trails through a hub the query does
-        // not name. Before this, every neighbour carried one flat score and
+        // not name, and a per-edge predicate factor (canonical edges boost,
+        // provisional edges weigh less, neither is filtered out). Before
+        // this, every neighbour carried one flat score and
         // ordering fell to chunk id, so hub-flooded trails crowded out the
         // trails a question actually asked for.
         var trailScores = await ScoreTrailsAsync(traversals, pathNodes, query, cancellationToken).ConfigureAwait(false);
@@ -1005,6 +1007,18 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
             return new Dictionary<long, double>();
         }
 
+        // Per-edge predicate factors (build sub-chunk 3): each event node on
+        // a trail contributes its stored predicate spelling; canonical
+        // spellings boost the trail and provisional spellings weigh it
+        // down, per the step (3) eval's surviving shape — a boost, never
+        // a filter, so provisional trails still reach their chunks.
+        var predicatesByEvent = new Dictionary<long, string?>();
+        foreach (var eventNode in pathNodes.Where(node => node.Kind == NodeKinds.Event))
+        {
+            var metadata = await _graphStore.GetNodeMetadataAsync(eventNode.Id, cancellationToken).ConfigureAwait(false);
+            predicatesByEvent[eventNode.Id] = metadata.GetValueOrDefault("event.predicate");
+        }
+
         var edges = await _graphStore
             .GetEdgesForNodesAsync(entityNodes.Keys.ToList(), cancellationToken)
             .ConfigureAwait(false);
@@ -1031,9 +1045,15 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
         foreach (var traversal in traversals)
         {
             var degrees = new List<int>();
+            var predicates = new List<string?>();
             var throughUnnamedHub = false;
             foreach (var nodeId in traversal.NodeIds)
             {
+                if (predicatesByEvent.TryGetValue(nodeId, out var predicate))
+                {
+                    predicates.Add(predicate);
+                }
+
                 if (!entityNodes.TryGetValue(nodeId, out var entity))
                 {
                     continue;
@@ -1047,7 +1067,7 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
                 }
             }
 
-            var score = GraphTrailScoring.ScoreTrail(degrees, throughUnnamedHub);
+            var score = GraphTrailScoring.ScoreTrail(degrees, throughUnnamedHub, predicates);
             if (!scores.TryGetValue(traversal.ChunkId, out var best) || score > best)
             {
                 scores[traversal.ChunkId] = score;
