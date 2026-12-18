@@ -244,6 +244,60 @@ def main():
             check("store file carries jobs and mac_last_seen",
                   isinstance(stored, dict) and len(stored["jobs"]) == 4
                   and isinstance(stored["mac_last_seen"], int))
+
+            # --- List: GET /jobs is agent-only, newest first ---
+            status, listing = call("GET", "/jobs", token="agent-test-token")
+            check("agent lists jobs newest first", status == 200
+                  and listing["total"] == 4
+                  and [j["id"] for j in listing["jobs"]] ==
+                  [job_c["id"], job_b["id"], job_a["id"], job_id])
+            check("listed jobs carry the public shape",
+                  all(set(j) == {"id", "command", "approved", "reason",
+                                 "status", "created_at", "claimed_at",
+                                 "finished_at", "result",
+                                 "cancel_requested", "result_discarded"}
+                      for j in listing["jobs"]))
+            status, done_only = call("GET", "/jobs?status=done",
+                                     token="agent-test-token")
+            check("status filter returns only matching jobs",
+                  status == 200 and done_only["total"] == 2
+                  and [j["id"] for j in done_only["jobs"]] ==
+                  [job_c["id"], job_id])
+            status, cancelled_only = call("GET", "/jobs?status=cancelled",
+                                          token="agent-test-token")
+            check("status filter matches cancelled jobs",
+                  status == 200 and cancelled_only["total"] == 2
+                  and all(j["status"] == "cancelled"
+                          for j in cancelled_only["jobs"]))
+            status, empty = call("GET", "/jobs?status=queued",
+                                 token="agent-test-token")
+            check("status filter with no matches is an empty list",
+                  status == 200 and empty["total"] == 0
+                  and empty["jobs"] == [])
+            status, page1 = call("GET", "/jobs?limit=2",
+                                 token="agent-test-token")
+            status2, page2 = call("GET", "/jobs?limit=2&offset=2",
+                                  token="agent-test-token")
+            check("pagination walks the list without overlap",
+                  status == 200 and status2 == 200
+                  and [j["id"] for j in page1["jobs"]] ==
+                  [job_c["id"], job_b["id"]]
+                  and [j["id"] for j in page2["jobs"]] ==
+                  [job_a["id"], job_id]
+                  and page1["limit"] == 2 and page2["offset"] == 2)
+            status, tail = call("GET", "/jobs?offset=99",
+                                token="agent-test-token")
+            check("offset past the end is an empty page",
+                  status == 200 and tail["jobs"] == []
+                  and tail["total"] == 4)
+            # Negative list checks run last in this instance: each one
+            # counts toward the auth-failure backoff limit.
+            status, _ = call("GET", "/jobs", token="mac-test-token")
+            check("mac token cannot list jobs (404)", status == 404)
+            status, _ = call("GET", "/jobs")
+            check("anonymous list is generic 404", status == 404)
+            status, _ = call("GET", "/jobs", token="wrong-token")
+            check("bad token list is generic 404", status == 404)
         finally:
             proc.terminate()
             proc.wait(timeout=5)

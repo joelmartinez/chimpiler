@@ -68,11 +68,16 @@ curl -s -X POST https://bridge.example.internal/jobs \
 # Read the job back: status, then the result when it is done.
 curl -s https://bridge.example.internal/jobs/<id> \
   -H "Authorization: Bearer $KLK_AGENT_TOKEN"
+
+# List recent jobs, newest first (history, dashboards, audits).
+curl -s "https://bridge.example.internal/jobs?limit=20" \
+  -H "Authorization: Bearer $KLK_AGENT_TOKEN"
 ```
 
 | Call | Meaning |
 | --- | --- |
 | `POST /jobs` | enqueue `{command, approved, reason}`; answers 201 with the job |
+| `GET /jobs` | list jobs newest first, each in the same shape as `GET /jobs/<id>`; `?status=` filters to one status, `?limit=` (default 50, max 500) and `?offset=` page through history; the answer carries `total` for the filter |
 | `GET /jobs/<id>` | the job's status and, when done, its `{exit_code, stdout, stderr}` |
 | `POST /jobs/<id>/cancel` | retract a job you posted (below) |
 | `GET /status` | the machine's last-seen time and the queued/claimed counts |

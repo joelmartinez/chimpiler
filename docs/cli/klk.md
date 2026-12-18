@@ -27,11 +27,12 @@ reference implementation:
 
 The real transport is a simple HTTPS web API (Joel's direction,
 2026-11-29 — this superseded the earlier signed-job/NATS queue
-design). Six calls:
+design). Seven calls:
 
 | Call | Auth | Meaning |
 | --- | --- | --- |
 | `POST /jobs` | agent bearer token | enqueue `{command, approved, reason}` |
+| `GET /jobs` | agent bearer token | list jobs, newest first; `?status=`, `?limit=`, `?offset=` |
 | `GET /jobs/next` | Mac bearer token | claim the oldest queued job (200 with the job, 204 when empty) |
 | `POST /jobs/<id>/result` | Mac bearer token | post `{exit_code, stdout, stderr}` |
 | `GET /jobs/<id>` | agent bearer token | read a job's status and result |

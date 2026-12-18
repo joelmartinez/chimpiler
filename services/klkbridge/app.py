@@ -2,9 +2,11 @@
 """klkbridge API: a tiny HTTPS job queue between an agent and a machine
 running the chimpiler klk client.
 
-Six calls, two bearer tokens, one JSON store on the /data volume:
+Seven calls, two bearer tokens, one JSON store on the /data volume:
 
   POST /jobs            (agent token)  enqueue {command, approved, reason}
+  GET  /jobs            (agent token)  list jobs, newest first;
+                                       ?status=, ?limit=, ?offset=
   GET  /jobs/next       (mac token)    claim the oldest queued job
   POST /jobs/<id>/result (mac token)   post {exit_code, stdout, stderr}
   GET  /jobs/<id>       (agent token)  read a job's status and result
@@ -38,6 +40,7 @@ import time
 import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 DATA_DIR = os.environ.get("KLK_DATA_DIR", "/data")
 SECRETS_DIR = os.environ.get("KLK_SECRETS_DIR", "/run/secrets")
@@ -227,6 +230,17 @@ class Store:
                     return dict(job)
             return None
 
+    def list_jobs(self, status=None, limit=50, offset=0):
+        """Jobs newest first, optionally filtered to one status.
+
+        Returns (page, total) where total counts every job matching
+        the filter, so a caller can page through the full history.
+        """
+        with self.lock:
+            jobs = [dict(j) for j in reversed(self.jobs)
+                    if status is None or j["status"] == status]
+            return jobs[offset:offset + limit], len(jobs)
+
 
 STORE = None
 TOKENS = {}
@@ -303,6 +317,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/":
             return self._send(200, {"ok": True})
+        if self.path.split("?", 1)[0] == "/jobs":
+            if not self._auth("agent"):
+                return self._send(404, GENERIC_404)
+            query = parse_qs(urlparse(self.path).query)
+
+            def _int_param(name, default):
+                try:
+                    return int(query[name][0])
+                except (KeyError, IndexError, ValueError):
+                    return default
+
+            limit = min(max(_int_param("limit", 50), 1), 500)
+            offset = max(_int_param("offset", 0), 0)
+            status_filter = query.get("status", [None])[0] or None
+            page, total = STORE.list_jobs(status=status_filter,
+                                          limit=limit, offset=offset)
+            return self._send(200, {"jobs": [public(j) for j in page],
+                                    "total": total, "limit": limit,
+                                    "offset": offset})
         if self.path == "/jobs/next":
             if not self._auth("mac"):
                 return self._send(404, GENERIC_404)
