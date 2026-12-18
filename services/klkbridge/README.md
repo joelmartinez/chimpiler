@@ -2,7 +2,7 @@
 
 The companion service for `chimpiler klk`. The klk client on a machine
 polls this service for jobs; an agent posts jobs and reads back results.
-It is a plain HTTPS job queue: six calls, two bearer tokens, one JSON
+It is a plain HTTPS job queue: seven calls, two bearer tokens, one JSON
 store on a data volume. No custom protocol.
 
 ## The calls
@@ -10,12 +10,21 @@ store on a data volume. No custom protocol.
 | Call | Token | What it does |
 | --- | --- | --- |
 | `POST /jobs` | agent | Enqueue a job: `{command, approved, reason}` |
+| `GET /jobs` | agent | List jobs, newest first; `?status=`, `?limit=`, `?offset=` |
 | `GET /jobs/next` | mac | Claim the oldest queued job |
 | `POST /jobs/<id>/result` | mac | Post the result: `{exit_code, stdout, stderr}` |
 | `GET /jobs/<id>` | agent | Read a job's status and result |
 | `POST /jobs/<id>/cancel` | agent | Cancel a queued or claimed job |
 | `GET /status` | agent | Mac presence (`mac_last_seen`) and queue counts |
 | `GET /` | none | Health check; returns only `{"ok": true}` |
+
+Listing: `GET /jobs` returns `{"jobs": [...], "total", "limit",
+"offset"}` with each job in the same public shape as `GET /jobs/<id>`,
+newest first. `status` filters to one status (`queued`, `claimed`,
+`done`, `cancelled`); `limit` defaults to 50 (max 500) and `offset`
+pages through the filtered history, with `total` counting every
+match. It is agent-token only, like the other reads: the mac token
+gets the same generic 404 as a bad token or an unknown route.
 
 Presence: every mac poll stamps `mac_last_seen` in the store, and
 `GET /status` returns it with the queued/claimed counts and the
