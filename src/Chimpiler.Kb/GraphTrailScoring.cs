@@ -10,7 +10,12 @@ namespace Chimpiler.Kb;
 /// as a hard filter (two gold trails ride on tail spellings), so canonical
 /// mapping ships here as a per-edge boost and provisional (unmapped)
 /// spellings stay traversable at a lower per-edge weight — never excluded.
-/// Conflicts gating and salience storage ship as separate sub-chunks.
+/// Salience (build sub-chunk 4) rides the same shape: each edge contributes
+/// its stored salience weight, so durable (1.0) and contextual (0.5) edges
+/// form the default traversal band and chore edges (0.2) are deprioritized
+/// but still positive — a trail is never dropped for its salience, and an
+/// explicit query reaches chore facts exactly as before, because the
+/// weight only scales the score.
 /// </summary>
 public static class GraphTrailScoring
 {
@@ -47,6 +52,14 @@ public static class GraphTrailScoring
         CanonicalPredicates.Resolve(predicate) is not null
             ? CanonicalPredicateBoostFactor
             : ProvisionalPredicateFactor;
+
+    /// <summary>
+    /// The per-edge salience factor for one relationship: its stored
+    /// salience weight under <see cref="KbSalience"/>, or the unclassified
+    /// (contextual) weight when the relationship carries no salience.
+    /// </summary>
+    public static double SalienceFactor(double? storedSalienceWeight) =>
+        KbSalience.EffectiveWeight(storedSalienceWeight);
 
     /// <summary>
     /// Per-entity downweight: 1 / (1 + log2(degree + 1)). A degree-0 entity
@@ -102,13 +115,21 @@ public static class GraphTrailScoring
     /// through a hub the query does not name, and by the geometric mean of
     /// its edges' predicate factors when <paramref name="trailPredicates"/>
     /// is supplied (canonical edges boost the trail, provisional edges
-    /// weigh it down; neither is ever filtered out). A trail with no
+    /// weigh it down; neither is ever filtered out). When
+    /// <paramref name="trailSalienceWeights"/> is supplied, the score is
+    /// further multiplied by the geometric mean of its edges' salience
+    /// factors: durable edges count at full weight, contextual and
+    /// unclassified edges at half, chore edges at a fifth — so the
+    /// durable+contextual band the step (3) eval chose as the default
+    /// threshold outranks chore trails, while a chore trail's score stays
+    /// positive and its chunks still surface. A trail with no
     /// entities scores at full weight before the hub and predicate factors.
     /// </summary>
     public static double ScoreTrail(
         IReadOnlyList<int> entityDegrees,
         bool passesThroughUnnamedHub,
-        IReadOnlyList<string?>? trailPredicates = null)
+        IReadOnlyList<string?>? trailPredicates = null,
+        IReadOnlyList<double?>? trailSalienceWeights = null)
     {
         var score = entityDegrees.Count == 0
             ? 1.0
@@ -122,6 +143,12 @@ public static class GraphTrailScoring
         {
             var predicateLogSum = trailPredicates.Sum(predicate => Math.Log(PredicateFactor(predicate)));
             score *= Math.Exp(predicateLogSum / trailPredicates.Count);
+        }
+
+        if (trailSalienceWeights is { Count: > 0 })
+        {
+            var salienceLogSum = trailSalienceWeights.Sum(weight => Math.Log(SalienceFactor(weight)));
+            score *= Math.Exp(salienceLogSum / trailSalienceWeights.Count);
         }
 
         return score;

@@ -715,7 +715,15 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
             node.AssertedUtc,
             node.LastVerifiedUtc,
             node.AssertedUtcIsBackfilled,
-            supersededByNodeId);
+            supersededByNodeId,
+            node.Kind == NodeKinds.Event ? metadata.GetValueOrDefault("salience.tier") : null,
+            node.Kind == NodeKinds.Event &&
+            metadata.TryGetValue("salience.weight", out var salienceWeightText) &&
+            double.TryParse(salienceWeightText, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var salienceWeight)
+                ? salienceWeight
+                : null,
+            node.Kind == NodeKinds.Event ? metadata.GetValueOrDefault("salience.profile") : null);
     }
 
     public async Task<int> RebuildAsync(ChunkingOptions? options = null, CancellationToken cancellationToken = default)
@@ -948,7 +956,8 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
         KbEntityRelationship relationship,
         long? chunkNodeId,
         string? assertionType,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        KbSalienceValue? salience = null)
     {
         var eventKey = $"event:{subjectNodeId}:{relationship.Predicate}:{objectNodeId}:{ComputeHash(relationship.Evidence)[..16]}";
         var eventNodeId = await _graphStore
@@ -963,6 +972,22 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "event.object", relationship.ObjectKey, cancellationToken).ConfigureAwait(false);
         await _graphStore.SetNodeMetadataAsync(eventNodeId, "assertion.confidence",
             relationship.Confidence.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
+        if (salience is not null)
+        {
+            // Salience lives on the event record beside predicate and
+            // confidence, following the same metadata pattern. No salience
+            // block in the manifest means no salience metadata here:
+            // consumers read the absence as unclassified (contextual).
+            await _graphStore.SetNodeMetadataAsync(eventNodeId, "salience.tier", salience.Tier, cancellationToken).ConfigureAwait(false);
+            await _graphStore.SetNodeMetadataAsync(eventNodeId, "salience.weight",
+                salience.Weight.ToString(System.Globalization.CultureInfo.InvariantCulture), cancellationToken).ConfigureAwait(false);
+            await _graphStore.SetNodeMetadataAsync(eventNodeId, "salience.profile", salience.Profile, cancellationToken).ConfigureAwait(false);
+            if (salience.OverrideNote is not null)
+            {
+                await _graphStore.SetNodeMetadataAsync(eventNodeId, "salience.override-note", salience.OverrideNote, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         if (assertionType is not null)
         {
             await _graphStore.SetNodeMetadataAsync(eventNodeId, "assertion.type", assertionType, cancellationToken).ConfigureAwait(false);
@@ -1013,10 +1038,20 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
         // down, per the step (3) eval's surviving shape — a boost, never
         // a filter, so provisional trails still reach their chunks.
         var predicatesByEvent = new Dictionary<long, string?>();
+        var salienceWeightsByEvent = new Dictionary<long, double?>();
         foreach (var eventNode in pathNodes.Where(node => node.Kind == NodeKinds.Event))
         {
             var metadata = await _graphStore.GetNodeMetadataAsync(eventNode.Id, cancellationToken).ConfigureAwait(false);
             predicatesByEvent[eventNode.Id] = metadata.GetValueOrDefault("event.predicate");
+            // Per-edge salience (build sub-chunk 4): the stored weight when
+            // the assert carried a salience block, null (unclassified,
+            // scored as contextual) when it did not.
+            salienceWeightsByEvent[eventNode.Id] =
+                metadata.TryGetValue("salience.weight", out var storedWeight) &&
+                double.TryParse(storedWeight, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var parsedWeight)
+                    ? parsedWeight
+                    : null;
         }
 
         var edges = await _graphStore
@@ -1046,12 +1081,18 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
         {
             var degrees = new List<int>();
             var predicates = new List<string?>();
+            var salienceWeights = new List<double?>();
             var throughUnnamedHub = false;
             foreach (var nodeId in traversal.NodeIds)
             {
                 if (predicatesByEvent.TryGetValue(nodeId, out var predicate))
                 {
                     predicates.Add(predicate);
+                }
+
+                if (salienceWeightsByEvent.TryGetValue(nodeId, out var salienceWeight))
+                {
+                    salienceWeights.Add(salienceWeight);
                 }
 
                 if (!entityNodes.TryGetValue(nodeId, out var entity))
@@ -1067,7 +1108,7 @@ public sealed partial class KnowledgeBase : IKnowledgeBase
                 }
             }
 
-            var score = GraphTrailScoring.ScoreTrail(degrees, throughUnnamedHub, predicates);
+            var score = GraphTrailScoring.ScoreTrail(degrees, throughUnnamedHub, predicates, salienceWeights);
             if (!scores.TryGetValue(traversal.ChunkId, out var best) || score > best)
             {
                 scores[traversal.ChunkId] = score;

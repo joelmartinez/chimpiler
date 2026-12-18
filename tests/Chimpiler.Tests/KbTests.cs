@@ -388,6 +388,67 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public void GraphTrailScoring_SalienceFactorUsesStoredWeightOrUnclassifiedDefault()
+    {
+        Assert.Equal(KbSalience.DurableWeight, GraphTrailScoring.SalienceFactor(KbSalience.DurableWeight));
+        Assert.Equal(KbSalience.ContextualWeight, GraphTrailScoring.SalienceFactor(KbSalience.ContextualWeight));
+        Assert.Equal(KbSalience.ChoreWeight, GraphTrailScoring.SalienceFactor(KbSalience.ChoreWeight));
+        // Absent salience is unclassified, treated as contextual.
+        Assert.Equal(KbSalience.UnclassifiedWeight, GraphTrailScoring.SalienceFactor(null));
+        Assert.Equal(KbSalience.ContextualWeight, KbSalience.UnclassifiedWeight);
+    }
+
+    [Fact]
+    public void GraphTrailScoring_SalienceOrdersDurableAboveContextualAboveChore_ChoreStillPositive()
+    {
+        var degrees = new[] { 2, 3 };
+        var plain = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false);
+        var durable = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false,
+            trailSalienceWeights: new double?[] { KbSalience.DurableWeight, KbSalience.DurableWeight });
+        var contextual = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false,
+            trailSalienceWeights: new double?[] { KbSalience.ContextualWeight, KbSalience.ContextualWeight });
+        var unclassified = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false,
+            trailSalienceWeights: new double?[] { null, null });
+        var chore = GraphTrailScoring.ScoreTrail(degrees, passesThroughUnnamedHub: false,
+            trailSalienceWeights: new double?[] { KbSalience.ChoreWeight, KbSalience.ChoreWeight });
+        Assert.Equal(plain * KbSalience.DurableWeight, durable, precision: 10);
+        Assert.Equal(plain * KbSalience.ContextualWeight, contextual, precision: 10);
+        Assert.Equal(contextual, unclassified, precision: 10);
+        Assert.Equal(plain * KbSalience.ChoreWeight, chore, precision: 10);
+        Assert.True(durable > contextual);
+        Assert.True(contextual > chore);
+        Assert.True(chore > 0);
+    }
+
+    [Fact]
+    public void KbSalience_ValidateNormalizesAndRejectsBadBlocks()
+    {
+        var durable = KbSalience.Validate(new KbManifestSalience("durable", 1.0, "joel-durable-bar@1"), "relationship");
+        Assert.Equal("durable", durable.Tier);
+        Assert.Equal(1.0, durable.Weight);
+        Assert.Equal("joel-durable-bar@1", durable.Profile);
+
+        // Weight omitted: the tier's profile weight is filled in; profile omitted: the v1 profile is assumed.
+        var chore = KbSalience.Validate(new KbManifestSalience("chore"), "relationship");
+        Assert.Equal(KbSalience.ChoreWeight, chore.Weight);
+        Assert.Equal(KbSalience.ProfileId, chore.Profile);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            KbSalience.Validate(new KbManifestSalience("eternal", 1.0, "joel-durable-bar@1"), "relationship"));
+        Assert.Throws<InvalidOperationException>(() =>
+            KbSalience.Validate(new KbManifestSalience("durable", 0.5, "joel-durable-bar@1"), "relationship"));
+        Assert.Throws<InvalidOperationException>(() =>
+            KbSalience.Validate(new KbManifestSalience("durable", 1.0, "someone-else@9"), "relationship"));
+
+        // A mismatched weight is allowed only with an explicit override note.
+        var overridden = KbSalience.Validate(
+            new KbManifestSalience("durable", 0.8, "joel-durable-bar@1", "standing rule, but stated once in passing"),
+            "relationship");
+        Assert.Equal(0.8, overridden.Weight);
+        Assert.Equal("standing rule, but stated once in passing", overridden.OverrideNote);
+    }
+
+    [Fact]
     public async Task GraphSearch_OnEmptyKnowledgeBase_ReturnsNoResults()
     {
         using var database = CreateDatabase();
@@ -1257,6 +1318,123 @@ public class KbTests : IDisposable
         // Unchanged asserted document re-adds as a no-op success.
         var again = await kb.StageDocumentAsync(primary);
         Assert.Equal("unchanged-asserted", again.Outcome);
+    }
+
+    [Fact]
+    public async Task Assert_SalienceRoundTripsOnRelationshipEvent_AbsentSalienceStaysUnclassified()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("salience.md", "Atlas controls the solar array. Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(source);
+        await kb.AssertDocumentAsync(source, new KbAssertionManifest(
+            new[]
+            {
+                new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "stated", 0.95),
+                new KbManifestEntity("system:heliostat", "system", "Heliostat", "Heliostat records identify the sunward hold setting.", "stated", 0.9)
+            },
+            new[]
+            {
+                new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", "stated", 0.95,
+                    new KbManifestSalience("durable", 1.0, "joel-durable-bar@1")),
+                new KbManifestRelationship("system:heliostat", "monitors", "system:atlas", "Heliostat records identify the sunward hold setting.", "stated", 0.9)
+            }));
+
+        var assertions = await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(1));
+        var durable = Assert.Single(assertions, assertion => assertion.Predicate == "uses");
+        Assert.Equal("durable", durable.SalienceTier);
+        Assert.Equal(1.0, durable.SalienceWeight);
+        Assert.Equal("joel-durable-bar@1", durable.SalienceProfile);
+
+        // No salience block: nothing stored, and consumers treat the
+        // instance as unclassified (contextual weight).
+        var unclassified = Assert.Single(assertions, assertion => assertion.Predicate == "monitors");
+        Assert.Null(unclassified.SalienceTier);
+        Assert.Null(unclassified.SalienceWeight);
+        Assert.Null(unclassified.SalienceProfile);
+        Assert.Equal(KbSalience.ContextualWeight, GraphTrailScoring.SalienceFactor(unclassified.SalienceWeight));
+
+        // Entities never carry salience.
+        Assert.All(assertions.Where(assertion => assertion.Kind == "entity"),
+            assertion =>
+            {
+                Assert.Null(assertion.SalienceTier);
+                Assert.Null(assertion.SalienceWeight);
+            });
+    }
+
+    [Fact]
+    public async Task Assert_InvalidTierOrMismatchedSalienceWeightIsRejected_OverrideNoteIsAccepted()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var source = WriteFile("salience-invalid.md", "Atlas controls the solar array. Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(source);
+
+        KbAssertionManifest ManifestWith(KbManifestSalience salience) => AtlasManifest() with
+        {
+            Relationships = new[]
+            {
+                new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", "stated", 0.95, salience)
+            }
+        };
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            kb.AssertDocumentAsync(source, ManifestWith(new KbManifestSalience("eternal", 1.0, "joel-durable-bar@1"))));
+        Assert.Contains("salience tier", error.Message);
+
+        error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            kb.AssertDocumentAsync(source, ManifestWith(new KbManifestSalience("durable", 0.5, "joel-durable-bar@1"))));
+        Assert.Contains("does not match tier", error.Message);
+
+        // Nothing registered by the rejected asserts; the document stays staged.
+        Assert.Empty(await kb.ListEntitiesAsync());
+        Assert.Single(await kb.ListStagedDocumentsAsync());
+
+        // The same mismatch asserts cleanly with an explicit override note.
+        var result = await kb.AssertDocumentAsync(source, ManifestWith(
+            new KbManifestSalience("durable", 0.5, "joel-durable-bar@1", "durable rule recorded in a passing status note")));
+        Assert.Equal(KbDocumentStates.Asserted, result.Document.State);
+        var assertions = await kb.GetDueForReviewAsync(DateTimeOffset.UtcNow.AddDays(1));
+        var stored = Assert.Single(assertions, assertion => assertion.Predicate == "uses");
+        Assert.Equal("durable", stored.SalienceTier);
+        Assert.Equal(0.5, stored.SalienceWeight);
+    }
+
+    [Fact]
+    public async Task GraphSearch_ChoreSalienceTrailStillSurfaces()
+    {
+        using var database = CreateDatabase();
+        var kb = CreateKnowledgeBase(database);
+        await kb.InitializeAsync();
+
+        var primary = WriteFile("chore-primary.md", "Atlas controls the solar array.");
+        var related = WriteFile("chore-related.md", "Heliostat records identify the sunward hold setting.");
+        await kb.AddDocumentAsync(primary);
+        await kb.AddDocumentAsync(related);
+        await kb.AssertDocumentAsync(related, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:heliostat", "system", "Heliostat", "Heliostat records identify the sunward hold setting.", "stated", 0.9) },
+            Array.Empty<KbManifestRelationship>()));
+        // The only trail to the related chunk rides a chore-tier edge:
+        // salience deprioritizes it in scoring but never filters it out.
+        await kb.AssertDocumentAsync(primary, new KbAssertionManifest(
+            new[] { new KbManifestEntity("system:atlas", "system", "Atlas", "Atlas controls the solar array.", "stated", 0.95) },
+            new[]
+            {
+                new KbManifestRelationship("system:atlas", "uses", "system:heliostat", "Atlas controls the solar array.", "stated", 0.95,
+                    new KbManifestSalience("chore", 0.2, "joel-durable-bar@1"))
+            }));
+
+        var graph = await kb.GraphSearchAsync("Atlas solar array", topK: 1, depth: 1);
+
+        var graphHit = Assert.Single(graph, result => result.SourcePath == Path.GetFullPath(related));
+        Assert.True(graphHit.FromGraphExpansion);
+        Assert.Equal("system:atlas \u2192 uses \u2192 system:heliostat", graphHit.GraphTrail);
+        Assert.True(graphHit.Score > 0);
     }
 
     [Fact]

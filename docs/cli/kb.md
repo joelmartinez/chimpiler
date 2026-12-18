@@ -76,7 +76,9 @@ The workflow, per document:
    becomes visible in one transaction, or nothing registers and the document stays staged with
    the failure reason recorded. Validation rejects evidence that is not in that document
    (verbatim or normalized Markdown), a missing stated/inferred classification, inferred
-   confidence above 0.7, relationship endpoints that are neither in the manifest nor registered
+   confidence above 0.7, a salience tier outside `durable`/`contextual`/`chore` or a salience
+   weight that does not match its tier under its named profile without an explicit override
+   note, relationship endpoints that are neither in the manifest nor registered
    live entities, and alias/key normalization collisions — those are rejected with the existing
    key as a suggestion, never stored as a silent duplicate. Writes are **sequential**: one writer
    at a time against a database; parallel reading and candidate extraction by subagents is fine,
@@ -116,11 +118,27 @@ Manifest shape:
       "object": "organization:electronic arts",
       "evidence": "Bob Tagart authorized Electronic Arts.",
       "assertionType": "stated",
-      "confidence": 0.95
+      "confidence": 0.95,
+      "salience": { "tier": "durable", "weight": 1.0, "profile": "joel-durable-bar@1" }
     }
   ]
 }
 ```
+
+**Salience** is an optional per-relationship block (entities never carry salience) under the
+profile `joel-durable-bar@1`. Tiers: `durable` (weight 1.0) — standing rules, lasting decisions,
+architecture, compliance/security/money facts, identity and relationships; `contextual`
+(weight 0.5) — real project or history state that orients, decays, or matters mainly inside its
+project; `chore` (weight 0.2) — completed one-off logistics, transient status or blockers, trivia
+with no future action attached. The tier, weight, and profile are stored on the relationship's
+event record. The weight must match the tier under the named profile, or the block must carry an
+explicit `overrideNote` explaining the exception; a mismatched weight without one is rejected, as
+is an unknown tier or profile. Omitting `salience` leaves the relationship unclassified, which
+consumers treat as contextual (weight 0.5). Confidence and salience are separate axes — confidence
+is how sure the evidence makes you, salience is how much the fact counts in trail ranking — and
+neither is derived from the other. Graph traversal weighs each edge by its salience: durable and
+contextual edges form the default band, chore edges are deprioritized but never hidden or filtered
+out, and plain text search is unchanged.
 
 A **zero-assertion document** is allowed only when it genuinely contains no extractable entity
 or relationship, and only with an explicit reason in the manifest:

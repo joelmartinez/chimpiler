@@ -268,6 +268,15 @@ internal static class KbCommandFactory
         public string? Evidence { get; set; }
         public string? AssertionType { get; set; }
         public double? Confidence { get; set; }
+        public ManifestSalienceDto? Salience { get; set; }
+    }
+
+    private sealed class ManifestSalienceDto
+    {
+        public string? Tier { get; set; }
+        public double? Weight { get; set; }
+        public string? Profile { get; set; }
+        public string? OverrideNote { get; set; }
     }
 
     private static KbAssertionManifest ReadManifest(string assertionsPath)
@@ -311,7 +320,14 @@ internal static class KbCommandFactory
                     relationship.Object ?? string.Empty,
                     relationship.Evidence ?? string.Empty,
                     relationship.AssertionType,
-                    relationship.Confidence))
+                    relationship.Confidence,
+                    relationship.Salience is null
+                        ? null
+                        : new KbManifestSalience(
+                            relationship.Salience.Tier,
+                            relationship.Salience.Weight,
+                            relationship.Salience.Profile,
+                            relationship.Salience.OverrideNote)))
                 .ToList(),
             dto.NoAssertionsReason);
     }
@@ -802,7 +818,8 @@ internal static class KbCommandFactory
             Indexing is extraction (success criterion, enforced by staged assert):
             - A document is not successfully indexed until its entities and relationships have been asserted with exact evidence. `chimpiler kb add <file>` only stages it: chunks and embeddings are stored, the document is invisible to search, graph-search, entities, stale, conflicts, and changes, and the output prints the staged document id. Never report a document or corpus as indexed on the `add` exit code or chunk count alone.
             - Workflow, per document, in the same process and session: (1) stage with `chimpiler kb add <file>`, (2) extract entity, alias, and relationship candidates from the document, (3) write a manifest JSON and assert it with `chimpiler kb assert --doc <id-or-source-path> --assertions <manifest.json>`, (4) verify counts and report proof. The assert is atomic: every assertion registers and the document becomes visible, or nothing registers and the document stays staged with the failure reason recorded. Prefer one document at a time; a directory `add` stages every file and each one still owes its own assert.
-            - Manifest shape: {"entities":[{"key":"person:bob tagart","kind":"person","surface":"Bob Tagart","evidence":"Bob Tagart authorized Electronic Arts.","assertionType":"stated","confidence":0.95}],"relationships":[{"subject":"person:bob tagart","predicate":"authorized","object":"organization:electronic arts","evidence":"Bob Tagart authorized Electronic Arts.","assertionType":"stated","confidence":0.95}]}. Relationship endpoints must be entities in the same manifest or already-registered live entities (see `chimpiler kb entities`).
+            - Manifest shape: {"entities":[{"key":"person:bob tagart","kind":"person","surface":"Bob Tagart","evidence":"Bob Tagart authorized Electronic Arts.","assertionType":"stated","confidence":0.95}],"relationships":[{"subject":"person:bob tagart","predicate":"authorized","object":"organization:electronic arts","evidence":"Bob Tagart authorized Electronic Arts.","assertionType":"stated","confidence":0.95,"salience":{"tier":"durable","weight":1.0,"profile":"joel-durable-bar@1"}}]}. Relationship endpoints must be entities in the same manifest or already-registered live entities (see `chimpiler kb entities`).
+            - Salience (per relationship only, never on entities): add the optional `salience` block to each relationship under profile `joel-durable-bar@1`. Tiers: `durable` (weight 1.0) — standing rules, lasting decisions, architecture, compliance/security/money facts, identity and relationships; `contextual` (weight 0.5) — real project or history state that orients, decays, or matters mainly inside its project; `chore` (weight 0.2) — completed one-off logistics, transient status or blockers, trivia with no future action attached. The weight must match the tier under the profile, or the block must carry an explicit `overrideNote` explaining the exception; a mismatched weight without one is rejected. Omitting `salience` leaves the relationship unclassified, which consumers treat as contextual (weight 0.5). Confidence and salience are separate axes: confidence is how sure the evidence makes you, salience is how much the fact should count in trail ranking — never derive one from the other. Graph traversal weighs edges by salience (durable and contextual form the default band; chore edges are deprioritized, never hidden), and plain text search ignores it.
             - For each candidate, record exact evidence (quoted source text from that document), whether it is stated or inferred, a confidence, and how aliases resolve. Stated means the source says it; inferred means the source supports a conclusion it does not state, and inferred confidence is capped at 0.7. Never present an inferred fact as stated. Resolve an alias to an existing stable key only when evidence proves it is the same entity; otherwise register a separate key and assert an `alias-candidate` relationship whose confidence reflects the uncertainty. A key or surface that collides with an existing entity after normalization is rejected with the existing key as a suggestion; use that key or clearly disambiguate, never register a silent duplicate.
             - KB indexes chunks and local embeddings; it does not infer entities, aliases, or relationships from prose. That judgment is yours, over the source text.
             - Assert sequentially: one writer at a time against a database. Parallel reading and candidate extraction by subagents is fine, but the orchestrator serializes the `add` and `assert` writes.

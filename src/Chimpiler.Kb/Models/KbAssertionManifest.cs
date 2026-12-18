@@ -43,10 +43,27 @@ public sealed record KbManifestEntity(
     double? Confidence = null);
 
 /// <summary>
+/// The optional per-relationship salience block of a manifest: how much
+/// this one relationship instance should count when graph trails are
+/// ranked, under a named salience profile. <see cref="Weight"/> must match
+/// <see cref="Tier"/> under the named profile (see
+/// <see cref="KbSalience"/>), unless <see cref="OverrideNote"/> carries an
+/// explicit reason for the exception. Salience and confidence are separate
+/// axes; neither is derived from the other. Entities never carry salience.
+/// </summary>
+public sealed record KbManifestSalience(
+    string? Tier,
+    double? Weight = null,
+    string? Profile = null,
+    string? OverrideNote = null);
+
+/// <summary>
 /// One relationship extracted from a document, as supplied to the assert step.
 /// Both endpoints must be entities in the same manifest or already-registered
 /// live entities. Evidence and assertion-type rules match
-/// <see cref="KbManifestEntity"/>.
+/// <see cref="KbManifestEntity"/>. <see cref="Salience"/> is optional:
+/// absent means unclassified, which consumers treat as contextual
+/// (weight <see cref="KbSalience.UnclassifiedWeight"/>).
 /// </summary>
 public sealed record KbManifestRelationship(
     string Subject,
@@ -54,7 +71,8 @@ public sealed record KbManifestRelationship(
     string Object,
     string Evidence,
     string? AssertionType,
-    double? Confidence = null);
+    double? Confidence = null,
+    KbManifestSalience? Salience = null);
 
 /// <summary>
 /// The extraction result for one document: every entity and relationship the
