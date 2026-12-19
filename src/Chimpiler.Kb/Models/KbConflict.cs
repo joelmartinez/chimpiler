@@ -2,7 +2,10 @@ namespace Chimpiler.Kb.Models;
 
 /// <summary>
 /// A pair of live relationship assertions that disagree: they share the same subject and
-/// predicate but name different objects. Both assertions stay stored and live — a
+/// the same single-valued canonical predicate (see <see cref="CanonicalPredicates"/>)
+/// but name different objects. Multi-valued predicates and unmapped spellings never
+/// produce a conflict — one subject can direct, use, or approve many things without
+/// contradiction. Both assertions stay stored and live — a
 /// conflict is data for a verifier to settle (by checking the evidence, and superseding
 /// the loser if one is wrong), never an error and never a reason to drop either claim.
 /// <para>

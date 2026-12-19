@@ -79,7 +79,8 @@ public sealed partial class KnowledgeBase
                             "agent-asserted"),
                         relationship.Match.Node.Id,
                         relationship.AssertionType,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        relationship.Salience).ConfigureAwait(false);
                     await _graphStore.RecordAssertionSourceAsync(
                         eventNodeId, document.Id, document.SourcePath, document.ContentHash, cancellationToken).ConfigureAwait(false);
                 }
@@ -139,7 +140,8 @@ public sealed partial class KnowledgeBase
         string AssertionType,
         double Confidence,
         long? SubjectNodeId,
-        long? ObjectNodeId);
+        long? ObjectNodeId,
+        KbSalienceValue? Salience = null);
 
     private sealed record ValidatedManifest(
         IReadOnlyList<ValidatedEntity> Entities,
@@ -286,6 +288,13 @@ public sealed partial class KnowledgeBase
             var label = $"relationship '{relationship.Subject.Trim()}' {relationship.Predicate.Trim()} '{relationship.Object.Trim()}'";
             var (assertionType, confidence) = ValidateAssertionClassification(
                 relationship.AssertionType, relationship.Confidence, label);
+            // Salience is optional (absent = unclassified, treated as
+            // contextual by consumers) and a separate axis from confidence:
+            // it is validated on its own rules, never derived from the
+            // confidence above.
+            var salience = relationship.Salience is null
+                ? null
+                : KbSalience.Validate(relationship.Salience, label);
             var subjectNodeId = await ResolveEndpointAsync(
                 relationship.Subject.Trim(), manifestKeys, existing, label, cancellationToken).ConfigureAwait(false);
             var objectNodeId = await ResolveEndpointAsync(
@@ -300,7 +309,7 @@ public sealed partial class KnowledgeBase
             }
 
             validatedRelationships.Add(new ValidatedRelationship(
-                relationship, match, assertionType, confidence, subjectNodeId, objectNodeId));
+                relationship, match, assertionType, confidence, subjectNodeId, objectNodeId, salience));
         }
 
         return new ValidatedManifest(validatedEntities, validatedRelationships);

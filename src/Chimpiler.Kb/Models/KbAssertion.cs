@@ -17,6 +17,12 @@ namespace Chimpiler.Kb.Models;
 /// through <see cref="Chimpiler.Kb.Abstractions.IKnowledgeBase.SupersedeAssertionAsync"/>:
 /// the replacement stays the live assertion, and this one is kept as history.
 /// </para>
+/// <para>
+/// <see cref="SalienceTier"/>, <see cref="SalienceWeight"/>, and <see cref="SalienceProfile"/>
+/// carry the per-instance salience asserted for a relationship (event) assertion under
+/// <see cref="KbSalience.ProfileId"/>; all three are null for entity assertions and for
+/// relationships asserted without a salience block (unclassified, treated as contextual).
+/// </para>
 /// </summary>
 public sealed record KbAssertion(
     long NodeId,
@@ -31,7 +37,10 @@ public sealed record KbAssertion(
     DateTimeOffset? AssertedUtc,
     DateTimeOffset? LastVerifiedUtc,
     bool AssertedUtcIsBackfilled = false,
-    long? SupersededByNodeId = null)
+    long? SupersededByNodeId = null,
+    string? SalienceTier = null,
+    double? SalienceWeight = null,
+    string? SalienceProfile = null)
 {
     /// <summary>
     /// When the assertion was last known good: the last verification time, falling back to
