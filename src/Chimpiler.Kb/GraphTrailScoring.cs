@@ -110,6 +110,40 @@ public static class GraphTrailScoring
     }
 
     /// <summary>
+    /// True when a trail passes THROUGH a hub the query does not name —
+    /// the hub appears on the trail with at least one more entity after
+    /// it, so the trail only crosses the hub on its way somewhere else.
+    /// A hub that is the trail's terminal entity is a destination, not a
+    /// pass-through: the 2026-12-20 weekly eval showed the other side of
+    /// hub suppression, where degree downweighting plus this penalty
+    /// pushed sole-source hub documents (corpus/xaius-trialpilot.md, the
+    /// only carrier of the ChronicleBio/UT Austin and Stripe Atlas facts)
+    /// below the graph cutoff and graph search regressed 6/8 to 5/8.
+    /// Trails that end at an unnamed hub keep their degree downweight —
+    /// hubs still count less per edge — but not the pass-through penalty.
+    /// </summary>
+    public static bool PassesThroughUnnamedHub(
+        IReadOnlyList<int> entityDegreesInTrailOrder,
+        IReadOnlyList<string> entityKeysInTrailOrder,
+        string query)
+    {
+        if (entityDegreesInTrailOrder.Count != entityKeysInTrailOrder.Count)
+        {
+            throw new ArgumentException("Degree and key lists must describe the same entities in the same order.");
+        }
+
+        for (var i = 0; i < entityDegreesInTrailOrder.Count - 1; i++)
+        {
+            if (IsHub(entityDegreesInTrailOrder[i]) && !QueryNamesEntity(query, entityKeysInTrailOrder[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Scores one trail as the geometric mean of its entities' downweights,
     /// multiplied by <see cref="HubPenaltyFactor"/> when the trail passes
     /// through a hub the query does not name, and by the geometric mean of

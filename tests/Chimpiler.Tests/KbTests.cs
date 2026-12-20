@@ -355,6 +355,33 @@ public class KbTests : IDisposable
     }
 
     [Fact]
+    public void GraphTrailScoring_PassThroughHubPenalized_TerminalHubIsDestination()
+    {
+        var hub = GraphTrailScoring.HubDegreeThreshold + 50;
+        // Hub mid-trail with another entity after it: pass-through.
+        Assert.True(GraphTrailScoring.PassesThroughUnnamedHub(
+            new[] { 2, hub, 3 },
+            new[] { "concept:alpha", "person:joel martinez", "concept:beta" },
+            "Who is handling the UCSF researcher lead?"));
+        // Hub as the terminal entity: a destination, not a pass-through,
+        // even when the query does not name it (sole-source protection).
+        Assert.False(GraphTrailScoring.PassesThroughUnnamedHub(
+            new[] { 2, hub },
+            new[] { "concept:alpha", "person:joel martinez" },
+            "Who is handling the UCSF researcher lead?"));
+        // Hub mid-trail but named by the query: the mandatory override.
+        Assert.False(GraphTrailScoring.PassesThroughUnnamedHub(
+            new[] { 2, hub, 3 },
+            new[] { "concept:alpha", "person:joel martinez", "concept:beta" },
+            "What did Joel Martinez direct?"));
+        // No hub on the trail at all.
+        Assert.False(GraphTrailScoring.PassesThroughUnnamedHub(
+            new[] { 2, 3 },
+            new[] { "concept:alpha", "concept:beta" },
+            "Who is handling the UCSF researcher lead?"));
+    }
+
+    [Fact]
     public void GraphTrailScoring_HubTrailScoresBelowDirectTrail()
     {
         var direct = GraphTrailScoring.ScoreTrail(new[] { 2, 3 }, passesThroughUnnamedHub: false);
